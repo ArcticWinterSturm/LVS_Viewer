@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environments
+.venv/
+venv/
+ENV/
+env/
+
+# App caches and outputs
+.hf-cache/
+diffusion/
+regens/
+hed/
+runware.key
+*.db
+*.log
+*.bak
+*.pp3
+*.xmp
