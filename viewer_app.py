@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-cressida_app.py — Cressida Main Window (Qt6)
+viewer_app.py — LVS Viewer Main Window (Qt6)  ·  Locusta 2.0.0
 AGPL v3 · ArcticWinter
 
 Dark-glass viewer for LVS photo databases.
@@ -11,19 +11,20 @@ from __future__ import annotations
 import os
 import re
 import sys
+import shutil
 import random
 import threading
 from datetime import datetime
 from typing import Optional, List, Dict, Set
 
 from PyQt6.QtCore import (
-    Qt, QSize, QTimer, pyqtSignal, QObject,
-    QPropertyAnimation, pyqtProperty, QEasingCurve, QPointF,
+    Qt, QSize, QTimer, pyqtSignal, QObject, QItemSelectionModel,
+    QPropertyAnimation, pyqtProperty, QEasingCurve, QPointF, QUrl,
 )
 from PyQt6.QtGui import (
     QAction, QColor, QFont, QIcon, QPainter, QPixmap, QImage,
     QKeySequence, QPalette, QPen, QPolygonF, QLinearGradient,
-    QFontMetrics, QBrush, QTextDocument,
+    QFontMetrics, QBrush, QTextDocument, QDesktopServices,
 )
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -38,15 +39,21 @@ from PyQt6.QtWidgets import (
 
 from PIL import Image, ImageQt
 
-from cressida_db import CressidaDB, FileRow, SessionRow, SCORE_CHANNELS
-from cressida_xmp import parse_xmp, parse_pp3, find_sidecars
-from cressida_masks import discover_related, RelatedImage, get_display_label
-from cressida_hed import decode_edge_map, save_hed_to_file
+from viewer_db import ViewerDB, FileRow, SessionRow, SCORE_CHANNELS
+from viewer_xmp import parse_xmp, parse_pp3, find_sidecars
+from viewer_masks import discover_related, RelatedImage, get_display_label
+from viewer_hed import decode_edge_map, save_hed_to_file
 from hesitancy_parser import HesitancyParser
 from burst_labels import burst_keywords
 
+# ── App identity ────────────────────────────────────────────────────────
+APP_NAME = "LVS Viewer"
+APP_CODENAME = "Locusta"
+APP_VERSION = "2.0.0"
+APP_TITLE = f"{APP_NAME} — {APP_CODENAME} {APP_VERSION}"
+
 try:
-    from cressida_generation import (
+    from viewer_generation import (
         ImageGenerator, GenerationCache, GenerationQueue, GenJob,
         RegensCache, RunwareClient, read_runware_key,
         check_generation_available,
@@ -100,12 +107,100 @@ BG_BAD   = "#3a2a2a"
 CANVAS   = "#0a0a0a"
 SCORE_BG = "#1e1e2e"
 
+# ── Edit-recipe sidecar layout ───────────────────────────────────────────
+# Grouped, human-readable rendering of the upstream editor's recipe, mirroring
+# the photoedit proof-image visual contract (TONE / PRESENCE / WB / DETAIL /
+# TONING / HSL). Driven by the ACR (.xmp) sidecar — clean signed intent — with
+# a curated pass over the RawTherapee (.pp3) recipe. Raw internal coefficients
+# (e.g. RT White-Balance Green multipliers) are intentionally not surfaced.
+
+# ACR / XMP groups: (settings-key, display-label, unit)
+_XMP_GROUPS = [
+    ("Tone", [
+        ("Exposure", "Exposure", "EV"),
+        ("Contrast", "Contrast", ""),
+        ("Highlights", "Highlights", ""),
+        ("Shadows", "Shadows", ""),
+        ("Whites", "Whites", ""),
+        ("Blacks", "Blacks", ""),
+    ]),
+    ("Presence", [
+        ("Texture", "Texture", ""),
+        ("Clarity", "Clarity", ""),
+        ("Dehaze", "Dehaze", ""),
+        ("Vibrance", "Vibrance", ""),
+        ("Saturation", "Saturation", ""),
+    ]),
+    ("White Balance", [
+        ("White Balance Temp", "Temp", "K"),
+        ("Tint", "Tint", ""),
+    ]),
+    ("Detail", [
+        ("Sharpness", "Sharpen", ""),
+        ("Luminance NR", "Luma NR", ""),
+        ("Color NR", "Color NR", ""),
+    ]),
+]
+
+_HSL_CHANNEL_ORDER = ["Red", "Orange", "Yellow", "Green",
+                      "Aqua", "Blue", "Purple", "Magenta"]
+
+# RawTherapee / PP3 groups: (rt-section, key, display-label, unit)
+_PP3_GROUPS = [
+    ("Tone", [
+        ("Exposure", "Compensation", "Exposure", "EV"),
+        ("Exposure", "Brightness", "Brightness", ""),
+        ("Exposure", "Contrast", "Contrast", ""),
+        ("Exposure", "Saturation", "Saturation", ""),
+        ("Exposure", "Black", "Blacks", ""),
+        ("Exposure", "HighlightCompr", "Highlight Compr", ""),
+        ("Exposure", "ShadowCompr", "Shadow Compr", ""),
+        ("Shadows & Highlights", "Highlights", "Highlights", ""),
+        ("Shadows & Highlights", "Shadows", "Shadows", ""),
+        ("Shadows & Highlights", "LocalContrast", "S/H Contrast", ""),
+    ]),
+    ("Presence", [
+        ("Vibrance", "Pastels", "Vibrance · pastels", ""),
+        ("Vibrance", "Saturated", "Vibrance · saturated", ""),
+        ("Local Contrast", "Amount", "Clarity", ""),
+        ("Haze Removal", "Strength", "Dehaze", ""),
+        ("Sharpening", "Amount", "Sharpen", ""),
+    ]),
+    ("White Balance", [
+        ("White Balance", "Temperature", "Temp", "K"),
+    ]),
+]
+
 # Score channels shown in the right-panel bars.
 # score_overall is in the tree column, not duplicated here.
 BAR_CHANNELS = [ch for ch in SCORE_CHANNELS if ch != "score_overall"]
 
 # Aesthetic scorer is 0.0–5.0 — bars normalize to this max.
 SCORE_MAX = 5.0
+
+# External file discovery for the new /select JPEG and /raws RAW buttons.
+JPEG_EXTS = {".jpg", ".jpeg"}
+RAW_EXTS = {
+    ".nef", ".nrw", ".cr2", ".cr3", ".arw", ".dng", ".raf",
+    ".rw2", ".orf", ".pef", ".srw", ".raw", ".rwl", ".x3f",
+}
+
+
+def _svg_icon(kind: str) -> QIcon:
+    """Small embedded-SVG source icons; no external assets."""
+    if kind == "raw":
+        bg, fg, txt = "#2b1838", "#cba6f7", "RAW"
+    elif kind == "edited":
+        bg, fg, txt = "#10233d", "#38bdf8", "EDT"
+    else:
+        bg, fg, txt = "#3a2c12", "#f9e2af", "JPG"
+    svg = f"""<svg xmlns='http://www.w3.org/2000/svg' width='64' height='32' viewBox='0 0 64 32'>
+      <rect x='1.5' y='1.5' width='61' height='29' rx='7' fill='{bg}' stroke='{fg}' stroke-width='3'/>
+      <text x='32' y='21' text-anchor='middle' font-family='Segoe UI,Arial' font-size='14' font-weight='700' fill='{fg}'>{txt}</text>
+    </svg>"""
+    pm = QPixmap()
+    pm.loadFromData(svg.encode("utf-8"), "SVG")
+    return QIcon(pm)
 
 
 def _master_sheet() -> str:
@@ -251,6 +346,7 @@ class _Signals(QObject):
     gen_error = pyqtSignal(str)
     keywords_ready = pyqtSignal(int, str)  # file_id, keywords
     keywords_batch = pyqtSignal(dict)      # {file_id: keywords} chunk
+    safeguard_done = pyqtSignal(str)       # stem — refresh ☣ icon + flash
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -352,6 +448,12 @@ T_YELLOW_2 = "#e08f2c"   # yellow-orange bottom
 T_GREEN_1 = "#9fe39a"    # green top
 T_GREEN_2 = "#5fae5b"    # green bottom
 
+# Safeguard (multi-select poisoning) — toxic-green to match the regen segment
+T_TOXIC_1 = "#8fd98f"
+T_TOXIC_2 = "#4a9e4a"
+T_PURPLE_1 = "#cba6f7"
+T_PURPLE_2 = "#8f5bd6"
+
 
 class TrapezoidGenButton(QWidget):
     """Trapezoidal generate control overlaid on the canvas top edge.
@@ -367,12 +469,15 @@ class TrapezoidGenButton(QWidget):
 
     generate_clicked = pyqtSignal()
     regen_clicked = pyqtSignal()
+    safeguard_clicked = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._mode = "single"
         self._gen_enabled = False
         self._regen_enabled = False
+        self._safeguard = False      # multi-select poisoning mode
+        self._safeguard_text = "☣ Safeguard"
         self._fold = 0.0          # 0 = expanded, 1 = folded
         self._hover_seg = None    # None | "gen" | "regen"
         self.setMouseTracking(True)
@@ -401,7 +506,7 @@ class TrapezoidGenButton(QWidget):
     def _set_fold(self, v: float):
         self._fold = max(0.0, min(1.0, v))
         # breathe only while folded in the generation (dual) view
-        if self._mode == "dual" and self._fold > 0.55:
+        if self._mode == "dual" and self._fold > 0.55 and not self._safeguard:
             if not self._pulse_timer.isActive():
                 self._pulse_timer.start()
         elif self._pulse_timer.isActive():
@@ -410,19 +515,28 @@ class TrapezoidGenButton(QWidget):
 
     fold = pyqtProperty(float, fget=_get_fold, fset=_set_fold)
 
-    def set_state(self, mode: str, gen_enabled: bool, regen_enabled: bool):
-        changed = mode != self._mode
+    def set_state(self, mode: str, gen_enabled: bool, regen_enabled: bool,
+                  safeguard: bool = False):
         self._mode = mode
         self._gen_enabled = gen_enabled
         self._regen_enabled = regen_enabled
-        self.setFixedSize(
-            TRAP_W_DUAL if mode == "dual" else TRAP_W_SINGLE, TRAP_H + 8)
-        if mode == "single":
+        self._safeguard = safeguard
+        # Safeguard mode: always dual layout, never folds, Generate greyed
+        if safeguard:
+            self.setFixedSize(TRAP_W_DUAL, TRAP_H + 8)
+            self._animate_to(0.0)    # always expanded
+        elif mode == "single":
+            self.setFixedSize(TRAP_W_SINGLE, TRAP_H + 8)
             self._animate_to(0.0)
-        elif not self.underMouse():
-            self._animate_to(1.0)   # rest state: folded slim strip with glow
+        else:
+            self.setFixedSize(TRAP_W_DUAL, TRAP_H + 8)
+            if not self.underMouse():
+                self._animate_to(1.0)
         self.update()
-        _ = changed
+
+    def set_safeguard_text(self, text: str):
+        self._safeguard_text = text or "☣ Safeguard"
+        self.update()
 
     def _animate_to(self, target: float):
         self._anim.stop()
@@ -432,12 +546,12 @@ class TrapezoidGenButton(QWidget):
 
     # ── interaction ──────────────────────────────────────────────────────
     def enterEvent(self, event):
-        if self._mode == "dual":
+        if self._mode == "dual" and not self._safeguard:
             self._animate_to(0.0)
         super().enterEvent(event)
 
     def leaveEvent(self, event):
-        if self._mode == "dual":
+        if self._mode == "dual" and not self._safeguard:
             self._animate_to(1.0)
         self._hover_seg = None
         self.update()
@@ -449,6 +563,11 @@ class TrapezoidGenButton(QWidget):
         super().mouseMoveEvent(event)
 
     def mousePressEvent(self, event):
+        if self._safeguard:
+            # In safeguard mode the whole purple bar is one action.
+            if self._regen_enabled:
+                self.safeguard_clicked.emit()
+            return
         if self._fold > 0.6:           # folded: first click just unfolds
             self._animate_to(0.0)
             return
@@ -491,7 +610,27 @@ class TrapezoidGenButton(QWidget):
 
         p.setPen(Qt.PenStyle.NoPen)
 
-        if self._mode == "dual":
+        if self._safeguard:
+            # Safeguard: whole-bar purple action; unmatched selected rows are
+            # swallowed/skipped by the queue layer.
+            pg = QLinearGradient(0, 0, 0, h)
+            pg.setColorAt(0, QColor(T_PURPLE_1))
+            pg.setColorAt(1, QColor(T_PURPLE_2))
+            if not self._regen_enabled:
+                pg.setColorAt(0, QColor("#5b5065"))
+                pg.setColorAt(1, QColor("#403748"))
+            p.setBrush(QBrush(pg))
+            p.drawPolygon(self._trap_poly(0, w, h))
+            if self._hover_seg and self._regen_enabled:
+                p.setBrush(QColor(255, 255, 255, 26))
+                p.drawPolygon(self._trap_poly(0, w, h))
+            p.setPen(QColor("#16091f" if self._regen_enabled else "#27222d"))
+            f = QFont("Segoe UI", 10)
+            f.setBold(True)
+            p.setFont(f)
+            p.drawText(0, 0, w, int(h), Qt.AlignmentFlag.AlignCenter,
+                       self._safeguard_text)
+        elif self._mode == "dual":
             # left: yellow-orange — Generate
             lg = QLinearGradient(0, 0, 0, h)
             lg.setColorAt(0, QColor(T_YELLOW_1))
@@ -504,10 +643,14 @@ class TrapezoidGenButton(QWidget):
                 QPointF(0, 0), QPointF(mid, 0),
                 QPointF(mid, h), QPointF(s, h)]))
 
-            # right: green — Regen
+            # right: green — Regen (or toxic-green Safeguard)
             rg = QLinearGradient(0, 0, 0, h)
-            rg.setColorAt(0, QColor(T_GREEN_1))
-            rg.setColorAt(1, QColor(T_GREEN_2))
+            if self._safeguard:
+                rg.setColorAt(0, QColor(T_TOXIC_1))
+                rg.setColorAt(1, QColor(T_TOXIC_2))
+            else:
+                rg.setColorAt(0, QColor(T_GREEN_1))
+                rg.setColorAt(1, QColor(T_GREEN_2))
             if not self._regen_enabled:
                 rg.setColorAt(0, QColor("#54705a"))
                 rg.setColorAt(1, QColor("#3c513f"))
@@ -538,11 +681,18 @@ class TrapezoidGenButton(QWidget):
                 f = QFont("Segoe UI", 10)
                 f.setBold(True)
                 p.setFont(f)
-                p.drawText(int(s), 0, int(mid - s), int(h),
-                           Qt.AlignmentFlag.AlignCenter, "⚡ Generate")
-                p.setPen(QColor("#0c1a0c"))
-                p.drawText(int(mid), 0, int(mid - s), int(h),
-                           Qt.AlignmentFlag.AlignCenter, "↻ Regen")
+                if self._safeguard:
+                    p.drawText(int(s), 0, int(mid - s), int(h),
+                               Qt.AlignmentFlag.AlignCenter, "Generate")
+                    p.setPen(QColor("#0c1a0c"))
+                    p.drawText(int(mid), 0, int(mid - s), int(h),
+                               Qt.AlignmentFlag.AlignCenter, "\u2623 Safeguard")
+                else:
+                    p.drawText(int(s), 0, int(mid - s), int(h),
+                               Qt.AlignmentFlag.AlignCenter, "\u26a1 Generate")
+                    p.setPen(QColor("#0c1a0c"))
+                    p.drawText(int(mid), 0, int(mid - s), int(h),
+                               Qt.AlignmentFlag.AlignCenter, "\u21bb Regen")
         else:
             # single: yellow-orange Generate trapezoid (NOT green)
             g = QLinearGradient(0, 0, 0, h)
@@ -584,6 +734,103 @@ class TrapezoidGenButton(QWidget):
 # Search-hit highlight delegate — paints column-0 text with the active
 # search terms tinted green (label search) in the left tree.
 # ═══════════════════════════════════════════════════════════════════════════
+
+class _FlashState:
+    """Per-stem flash animation state: font scale-up + glow color pulse.
+
+    The flash makes a newly-generated/safeguarded row pop in peripheral vision:
+    the name text scales up to 1.25x then eases back over ~1s, with a colored
+    glow border pulsing around it. Shared between the flash coordinator and
+    the tree delegate so the delegate renders it with priority over the
+    stylesheet (which previously killed setBackground flashes on selected rows).
+    """
+    def __init__(self):
+        self.stems: Dict[str, dict] = {}
+
+    def start(self, stem: str, color: str):
+        self.stems[stem] = {"color": color, "pulse": 0, "font_scale": 1.25}
+
+    def step(self, stem: str) -> bool:
+        s = self.stems.get(stem)
+        if not s:
+            return False
+        s["pulse"] += 1
+        s["font_scale"] = max(1.0, s["font_scale"] - 0.0625)
+        if s["pulse"] >= 6:
+            del self.stems[stem]
+            return False
+        return True
+
+    def get(self, stem: str) -> Optional[dict]:
+        return self.stems.get(stem)
+
+    def clear(self):
+        self.stems.clear()
+
+
+class _FlashTreeDelegate(QStyledItemDelegate):
+    """Tree delegate that paints the gen/safeguard flash with priority over
+    the stylesheet. Falls through to HighlightDelegate behaviour (search
+    highlighting) when no flash is active for a row.
+
+    Flash rendering:
+      • A colored translucent rectangle fills the row (pulse on/off)
+      • The name text is drawn at the scaled-up font size (eases back to 1.0)
+    This delegate wraps an inner HighlightDelegate for the non-flash path.
+    """
+    def __init__(self, parent, flash: _FlashState, inner: HighlightDelegate):
+        super().__init__(parent)
+        self._flash = flash
+        self._inner = inner
+
+    def set_terms(self, terms, color):
+        self._inner.set_terms(terms, color)
+
+    def paint(self, painter, option, index):
+        # Try to get the stem for this row
+        tree = self.parent()
+        stem = ""
+        if tree is not None:
+            item = tree.topLevelItem(index.row())
+            if item is not None:
+                # We stored stems as a parallel list on the window; look up
+                # via data role on column 0.
+                pass
+        # Get stem from the index's model data if available
+        stem = index.data(Qt.ItemDataRole.UserRole + 10) or ""
+        flash_info = self._flash.get(stem) if stem else None
+
+        if flash_info and index.column() == 0:
+            self.initStyleOption(option, index)
+            on = flash_info["pulse"] % 2 == 0
+            flash_color = QColor(flash_info["color"])
+            text = option.text
+            option.text = ""
+            style = option.widget.style() if option.widget else QApplication.style()
+            style.drawControl(QStyle.ControlElement.CE_ItemViewItem,
+                              option, painter, option.widget)
+            if on:
+                painter.fillRect(option.rect, QColor(
+                    flash_color.red(), flash_color.green(),
+                    flash_color.blue(), 60))
+            # scaled-up font for the name
+            font = QFont(option.font)
+            scale = flash_info.get("font_scale", 1.0)
+            font.setPointSizeF(max(1.0, font.pointSizeF() * scale))
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(QColor(FG))
+            painter.drawText(option.rect.adjusted(4, 0, -4, 0),
+                             Qt.AlignmentFlag.AlignVCenter
+                             | Qt.AlignmentFlag.AlignLeft, text)
+            return
+
+        # No flash for this row — defer to inner delegate (search highlighting)
+        if self._inner.terms and index.column() == 0:
+            self._inner.paint(painter, option, index)
+        else:
+            super().paint(painter, option, index)
+
 
 class HighlightDelegate(QStyledItemDelegate):
     def __init__(self, parent=None):
@@ -983,17 +1230,17 @@ class CollapsibleSection(QWidget):
 # Main Window
 # ═══════════════════════════════════════════════════════════════════════════
 
-class CressidaWindow(QMainWindow):
+class ViewerWindow(QMainWindow):
     def __init__(self, working_dir: str):
         super().__init__()
         self.working_dir = os.path.abspath(working_dir)
-        self.setWindowTitle(f"Cressida — {os.path.basename(self.working_dir)}")
+        self.setWindowTitle(f"{APP_TITLE} — {os.path.basename(self.working_dir)}")
         self.setGeometry(50, 50, 1500, 900)
         self.setMinimumSize(1100, 700)
         self.setStyleSheet(_master_sheet())
 
         # State
-        self.db: Optional[CressidaDB] = None
+        self.db: Optional[ViewerDB] = None
         self._all_file_list: List[FileRow] = []
         self._base_list: List[FileRow] = []
         self._display_items: List[FileRow] = []
@@ -1005,7 +1252,7 @@ class CressidaWindow(QMainWindow):
         self._marquee_row: int = -1        # tree row under marquee scroll
         self._search_query: str = ""
         self._search_side: str = "label"   # 'label' (green ◀) | 'caption' (blue ▶)
-        self._sort_before_search: str = "Edited First"
+        self._sort_before_search: str = "All Database"
         self._caption_map: Optional[Dict[int, str]] = None
         self._marquee_offset: int = 0
         self._load_gen: int = 0
@@ -1013,11 +1260,16 @@ class CressidaWindow(QMainWindow):
         # Edited / masks tracking
         self._edited_stems: Set[str] = set()
         self._masked_stems: Set[str] = set()
+        self._select_folder_stems: Set[str] = set()
+        self._select_folder_order: Dict[str, int] = {}
         self._edited_only: bool = False
 
         # Burst expansion state
         self._burst_parent_stem: Optional[str] = None
         self._burst_items: List[FileRow] = []
+
+        # Flash animation state (gen/safeguard row pulse)
+        self._flash = _FlashState()
 
         # Signals
         self._sig = _Signals()
@@ -1028,6 +1280,7 @@ class CressidaWindow(QMainWindow):
         self._sig.gen_done.connect(self._on_gen_done)
         self._sig.gen_flash.connect(self._on_gen_flash)
         self._sig.gen_error.connect(lambda m: self._log(f"Queue error: {m}"))
+        self._sig.safeguard_done.connect(self._on_safeguard_done)
 
         # Hesitancy parser
         self.hesitancy = HesitancyParser(self.working_dir)
@@ -1119,6 +1372,7 @@ class CressidaWindow(QMainWindow):
         self._trap = TrapezoidGenButton(self._canvas)
         self._trap.generate_clicked.connect(self._do_generate)
         self._trap.regen_clicked.connect(self._do_regenerate)
+        self._trap.safeguard_clicked.connect(self._do_safeguard)
         self._trap.hide()
         self._canvas.installEventFilter(self)
 
@@ -1134,6 +1388,36 @@ class CressidaWindow(QMainWindow):
         # Description-mode marquee: words static unless the row is BOTH
         # selected and under the mouse → then infinite scroll.
         if hasattr(self, "_tree") and obj is self._tree.viewport():
+            if event.type() == event.Type.MouseButtonPress and \
+                    event.button() == Qt.MouseButton.LeftButton:
+                # Block rubber-band selection: if the press is on empty
+                # viewport space (no item), consume the event so only
+                # Shift/Ctrl can build a multi-selection (no drag-select).
+                item = self._tree.itemAt(event.position().toPoint())
+                if item is None:
+                    return True
+                if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                    # Robust Ctrl non-contiguous toggle. Handling it here avoids
+                    # QTreeWidget's current-item path clearing the selection on
+                    # some PyQt6 builds/styles.
+                    was_selected = item.isSelected()
+                    self._tree.setCurrentItem(
+                        item, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
+                    item.setSelected(not was_selected)
+                    idx = self._tree.indexOfTopLevelItem(item)
+                    if 0 <= idx < len(self._display_items):
+                        self._load_details_for_index(idx)
+                    self._on_tree_selection_changed()
+                    return True
+            if event.type() == event.Type.MouseMove and \
+                    (event.buttons() & Qt.MouseButton.LeftButton) and \
+                    not (event.modifiers() & (Qt.KeyboardModifier.ControlModifier |
+                                              Qt.KeyboardModifier.ShiftModifier)):
+                # ExtendedSelection is needed for Ctrl non-contiguous + Shift
+                # range select, but its default left-drag behaviour rubber-band
+                # selects many rows. Consume unmodified drag-move events so a
+                # plain drag cannot accidentally enter Safeguard mode.
+                return True
             if event.type() == event.Type.MouseMove and self._desc_mode:
                 item = self._tree.itemAt(event.position().toPoint())
                 row = self._tree.indexOfTopLevelItem(item) if item else -1
@@ -1216,9 +1500,12 @@ class CressidaWindow(QMainWindow):
         sort_lbl.setFixedWidth(32)
         self._sort_combo = QComboBox()
         self._sort_combo.addItems([
-            "Edited First", "Capture Time", "Score ↓", "File Name",
-            "Preview Available", "Masks Available",
+            "All Database", "Selected Only", "Edited First", "Capture Time",
+            "Score ↓", "File Name", "Preview Available", "Masks Available",
         ])
+        # Default requested behaviour: start in select/-only mode every time,
+        # while keeping All Database available as the first dropdown entry.
+        self._sort_combo.setCurrentText("Selected Only")
         self._sort_combo.setFixedWidth(150)
         self._sort_combo.currentIndexChanged.connect(self._on_sort_changed)
         sort_row.addWidget(sort_lbl)
@@ -1303,7 +1590,8 @@ class CressidaWindow(QMainWindow):
         self._tree.setColumnWidth(2, 25)
         self._tree.setRootIsDecorated(False)
         self._tree.setAlternatingRowColors(True)
-        self._tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self._tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._tree.setStyleSheet(f"""
             QTreeWidget {{
                 background: {BG2};
@@ -1330,12 +1618,15 @@ class CressidaWindow(QMainWindow):
             }}
         """)
         self._tree.currentItemChanged.connect(self._on_tree_select)
+        self._tree.itemSelectionChanged.connect(self._on_tree_selection_changed)
         # Mouse tracking for Description-mode marquee (hover row detection)
         self._tree.setMouseTracking(True)
         self._tree.viewport().installEventFilter(self)
-        # Search-hit highlighter (green for label hits)
+        # Search-hit highlighter (green for label hits) + flash delegate
         self._hl_delegate = HighlightDelegate(self._tree)
-        self._tree.setItemDelegateForColumn(0, self._hl_delegate)
+        self._flash_delegate = _FlashTreeDelegate(
+            self._tree, self._flash, self._hl_delegate)
+        self._tree.setItemDelegateForColumn(0, self._flash_delegate)
         vlay.addWidget(self._tree, stretch=1)
 
         # ── Bottom row of the left panel — where 15/1555 lives ──────────
@@ -1423,6 +1714,45 @@ class CressidaWindow(QMainWindow):
             lbl.setStyleSheet(lbl_style)
             self._info_labels[key] = lbl
             self._sec_info.body_layout.addWidget(lbl)
+        # RAW/JPEG source buttons live with File Info (near the Burst line),
+        # not in the left navigation row. Icons are embedded SVG assets.
+        src_row = QHBoxLayout()
+        src_row.setContentsMargins(4, 0, 4, 2)
+        src_row.setSpacing(6)
+        self._raw_btn = QPushButton("")
+        self._raw_btn.setIcon(_svg_icon("raw"))
+        self._raw_btn.setIconSize(QSize(42, 22))
+        self._raw_btn.setToolTip("Open matching RAW from raws/")
+        self._raw_btn.clicked.connect(lambda: self._open_current_source("raw"))
+        self._raw_btn.setVisible(False)
+        self._jpg_btn = QPushButton("")
+        self._jpg_btn.setIcon(_svg_icon("jpeg"))
+        self._jpg_btn.setIconSize(QSize(42, 22))
+        self._jpg_btn.setToolTip("Open matching JPEG from select/")
+        self._jpg_btn.clicked.connect(lambda: self._open_current_source("jpeg"))
+        self._jpg_btn.setVisible(False)
+        self._edited_btn = QPushButton("Edited")
+        self._edited_btn.setIcon(_svg_icon("edited"))
+        self._edited_btn.setIconSize(QSize(42, 22))
+        self._edited_btn.setToolTip("Open matching edited output from edits/output/")
+        self._edited_btn.clicked.connect(lambda: self._open_current_source("edited"))
+        self._edited_btn.setVisible(False)
+        for b in (self._raw_btn, self._jpg_btn, self._edited_btn):
+            b.setStyleSheet(f"""
+                QPushButton {{ background: {BG3}; color: {FG};
+                    border: 1px solid {BG4}; border-radius: 4px;
+                    padding: 2px 6px; font-size: 10px; font-weight: bold; }}
+                QPushButton:hover {{ background: {BG4}; }}
+            """)
+            src_row.addWidget(b)
+        self._edited_btn.setStyleSheet(f"""
+            QPushButton {{ background: #071626; color: #38bdf8;
+                border: 1px solid #38bdf8; border-radius: 4px;
+                padding: 2px 8px; font-size: 10px; font-weight: bold; }}
+            QPushButton:hover {{ background: #10233d; }}
+        """)
+        src_row.addStretch()
+        self._sec_info.body_layout.addLayout(src_row)
         self._right_layout.insertWidget(self._right_layout.count() - 1, self._sec_info)
 
         # Scores
@@ -1463,7 +1793,7 @@ class CressidaWindow(QMainWindow):
         self._right_layout.insertWidget(self._right_layout.count() - 1, self._sec_masks)
 
         # XMP
-        self._sec_xmp = CollapsibleSection("XMP Sidecar", collapsed=True)
+        self._sec_xmp = CollapsibleSection("XMP Sidecar", collapsed=False)
         self._xmp_text = QLabel("—")
         self._xmp_text.setWordWrap(True)
         self._xmp_text.setStyleSheet(
@@ -1472,8 +1802,8 @@ class CressidaWindow(QMainWindow):
         self._sec_xmp.body_layout.addWidget(self._xmp_text)
         self._right_layout.insertWidget(self._right_layout.count() - 1, self._sec_xmp)
 
-        # BAK/PP3
-        self._sec_recipe = CollapsibleSection("Edit Recipe (.pp3 / .bak)", collapsed=True)
+        # PP3 recipe
+        self._sec_recipe = CollapsibleSection("Edit Recipe (.pp3)", collapsed=False)
         self._recipe_text = QLabel("—")
         self._recipe_text.setWordWrap(True)
         self._recipe_text.setStyleSheet(
@@ -1610,7 +1940,7 @@ class CressidaWindow(QMainWindow):
         gen = self._load_gen
 
         def worker():
-            db = CressidaDB(self.working_dir)
+            db = ViewerDB(self.working_dir)
             if gen != self._load_gen:
                 db.close()
                 return
@@ -1619,6 +1949,8 @@ class CressidaWindow(QMainWindow):
             self._masked_stems = db.get_masked_stems()
             items = db.get_file_list()
             self._all_file_list = items
+            self._refresh_select_cache()
+            items = self._apply_filter()
             items = self._apply_sort(items)
             if gen == self._load_gen:
                 self._sig.files_ready.emit(items)
@@ -1631,12 +1963,18 @@ class CressidaWindow(QMainWindow):
 
     def _apply_sort(self, items: List[FileRow]) -> List[FileRow]:
         items = list(items)
-        mode = self._sort_combo.currentText() if hasattr(self, '_sort_combo') else "Edited First"
+        mode = self._sort_combo.currentText() if hasattr(self, '_sort_combo') else "Selected Only"
         if mode in ("Search Label", "Search Caption"):
             # while searching, keep ordering by the sort we had before
             mode = self._sort_before_search
 
-        if mode == "Edited First":
+        if mode == "Selected Only":
+            items.sort(key=lambda f: (
+                self._select_folder_order.get(f.stem, 10**9),
+                f.capture_time or "", f.file_name or ""))
+        elif mode == "All Database":
+            items.sort(key=lambda f: (f.capture_time or "", f.file_name or ""))
+        elif mode == "Edited First":
             items.sort(key=lambda f: (
                 0 if f.stem in self._edited_stems else 1,
                 f.capture_time or ""))
@@ -1659,7 +1997,18 @@ class CressidaWindow(QMainWindow):
         return items
 
     def _apply_filter(self) -> List[FileRow]:
-        if self._edited_only:
+        mode = self._sort_combo.currentText() if hasattr(self, '_sort_combo') else "Selected Only"
+        if mode in ("Search Label", "Search Caption"):
+            mode = self._sort_before_search
+
+        # Re-scan select/ on refresh so dropping/removing JPEGs updates the
+        # default Selected Only view without restarting the app.
+        self._refresh_select_cache()
+
+        if mode == "Selected Only":
+            items = [f for f in self._all_file_list
+                     if f.stem in self._select_folder_stems]
+        elif self._edited_only:
             items = [f for f in self._all_file_list if f.stem in self._edited_stems]
         else:
             items = list(self._all_file_list)
@@ -1838,6 +2187,14 @@ class CressidaWindow(QMainWindow):
     # ════════════════════════════════════════════════════════════════════
 
     def _on_files(self, items):
+        # If "Selected Only" yields nothing (no select/ folder), fall back to
+        # All Database so the viewer isn't blank on first open.
+        if not items and self._sort_combo.currentText() == "Selected Only":
+            self._sort_combo.blockSignals(True)
+            self._sort_combo.setCurrentText("All Database")
+            self._sort_before_search = "All Database"
+            self._sort_combo.blockSignals(False)
+            items = self._apply_sort(self._apply_filter())
         self._base_list = items
         self._rebuild_display()
         # Description default ON → kick the background wordbag batch once
@@ -1857,8 +2214,104 @@ class CressidaWindow(QMainWindow):
                     self._display_items.insert(parent_idx + 1 + j, sib)
         self._populate_tree()
 
+    def _safeguard_dir(self) -> str:
+        return os.path.join(self.working_dir, "select")
+
+    def _safeguard_backup_dir(self) -> str:
+        return os.path.join(self.working_dir, "select", "backup")
+
+    def _refresh_select_cache(self) -> None:
+        """Cache stems present in select/ for the default Selected Only view.
+
+        Only top-level files are considered; select/backup is intentionally
+        ignored because it is the safeguard archive, not the active selection.
+        """
+        stems: Set[str] = set()
+        order: Dict[str, int] = {}
+        sel_dir = self._safeguard_dir()
+        if os.path.isdir(sel_dir):
+            files = []
+            for f in os.listdir(sel_dir):
+                p = os.path.join(sel_dir, f)
+                if not os.path.isfile(p):
+                    continue
+                base, ext = os.path.splitext(f)
+                if ext.lower() in JPEG_EXTS:
+                    files.append((f.lower(), base))
+            for i, (_, base) in enumerate(sorted(files)):
+                stems.add(base)
+                order.setdefault(base, i)
+        self._select_folder_stems = stems
+        self._select_folder_order = order
+
+    def _find_matching_file(self, folder: str, stem: str, exts: Set[str]) -> Optional[str]:
+        """Case-insensitive exact stem+extension lookup inside one folder."""
+        if not stem:
+            return None
+        d = os.path.join(self.working_dir, folder)
+        if not os.path.isdir(d):
+            return None
+        target = stem.lower()
+        for f in os.listdir(d):
+            p = os.path.join(d, f)
+            if not os.path.isfile(p):
+                continue
+            base, ext = os.path.splitext(f)
+            if base.lower() == target and ext.lower() in exts:
+                return p
+        return None
+
+    def _raw_path_for(self, stem: str) -> Optional[str]:
+        return self._find_matching_file("raws", stem, RAW_EXTS)
+
+    def _jpeg_path_for(self, stem: str) -> Optional[str]:
+        return self._find_matching_file("select", stem, JPEG_EXTS)
+
+    def _edited_path_for(self, stem: str) -> Optional[str]:
+        # Common LVS edit output: edits/output/DSC03987_edited.jpg.
+        if not stem:
+            return None
+        d = os.path.join(self.working_dir, "edits", "output")
+        if not os.path.isdir(d):
+            return None
+        targets = {stem.lower(), f"{stem}_edited".lower()}
+        for f in os.listdir(d):
+            p = os.path.join(d, f)
+            if not os.path.isfile(p):
+                continue
+            base, ext = os.path.splitext(f)
+            if base.lower() in targets and ext.lower() in {".jpg", ".jpeg", ".png", ".tif", ".tiff"}:
+                return p
+        return None
+
+    def _select_filename_for(self, stem: str) -> Optional[str]:
+        """Find the actual filename of this stem inside select/ (any ext)."""
+        sel_dir = self._safeguard_dir()
+        if not os.path.isdir(sel_dir):
+            return None
+        for f in os.listdir(sel_dir):
+            base, _ = os.path.splitext(f)
+            if base == stem:
+                return f
+        return None
+
+    def _is_safeguarded(self, stem: str) -> bool:
+        """A file is safeguarded when its original exists in select/backup/
+        AND the (poisoned) copy exists in select/."""
+        if not stem:
+            return False
+        fname = self._select_filename_for(stem)
+        if not fname:
+            return False
+        in_select = os.path.isfile(os.path.join(self._safeguard_dir(), fname))
+        in_backup = os.path.isfile(
+            os.path.join(self._safeguard_backup_dir(), fname))
+        return in_select and in_backup
+
     def _gen_mark_for(self, stem: str) -> str:
-        """⚡ local gen / ☁ regen — whichever artifact is NEWEST wins.
+        """⚡ local gen / ☁ regen / ☣ safeguarded — newest artifact wins for
+        gen vs regen; ☣ is shown independently when both select/ and
+        select/backup/ contain the file (i.e. it has been poisoned).
 
         Fixes the restart bug: previously local-gen presence always beat the
         regen check, so a stem regenerated via Runware reverted from ☁ back
@@ -1877,9 +2330,13 @@ class CressidaWindow(QMainWindow):
                 return -1.0
 
         gen_t, reg_t = _mt(gen_path), _mt(reg_path)
-        if gen_t < 0 and reg_t < 0:
-            return ""
-        return "☁" if reg_t >= gen_t else "⚡"
+        mark = ""
+        if gen_t >= 0 or reg_t >= 0:
+            mark = "\u2601" if reg_t >= gen_t else "\u26a1"
+        # Safeguard takes priority when present (most relevant status)
+        if self._is_safeguarded(stem):
+            mark = "\u2623"
+        return mark
 
     def _populate_tree(self):
         self._stop_tree_marquee()
@@ -1903,6 +2360,8 @@ class CressidaWindow(QMainWindow):
 
             tree_item = QTreeWidgetItem([name, sc, gen_mark])
             tree_item.setToolTip(0, item.file_name or "")
+            # Store stem for the flash delegate + safeguard icon lookups
+            tree_item.setData(0, Qt.ItemDataRole.UserRole + 10, item.stem)
             bg = BG3 if i % 2 == 0 else BG2
             if is_burst_sib:
                 bg = BG4
@@ -1919,6 +2378,28 @@ class CressidaWindow(QMainWindow):
     # Navigation
     # ════════════════════════════════════════════════════════════════════
 
+    def _on_tree_selection_changed(self):
+        """Refresh the trapezoid when the selection count changes so it
+        switches between normal Generate/Regen and multi-select Safeguard."""
+        if hasattr(self, "_trap"):
+            self._update_gen_button()
+
+    def _load_details_for_index(self, idx: int):
+        """Load right-panel details for idx without touching tree selection."""
+        if idx < 0 or idx >= len(self._display_items):
+            return
+        self.current_index = idx
+        self._nav_label.setText(f"{idx + 1} / {len(self._display_items)}")
+        file_id = self._display_items[idx].file_id
+        gen = self._load_gen
+
+        def worker():
+            details = self.db.get_file_details(file_id) if self.db else None
+            if gen == self._load_gen:
+                self._sig.details_ready.emit(details)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _on_tree_select(self, current, previous):
         if current is None:
             return
@@ -1928,7 +2409,14 @@ class CressidaWindow(QMainWindow):
 
         item = self._display_items[idx]
 
-        # Burst expansion
+        # If multiple items are selected (Ctrl/Shift), just update the current
+        # index + load details. Do NOT call setCurrentItem (breaks multi-
+        # selection) or trigger burst expansion (repopulates -> destroys it).
+        if len(self._tree.selectedItems()) > 1:
+            self._load_details_for_index(idx)
+            return
+
+        # Burst expansion (single-select only)
         if (self._edited_only
                 and item.stem in self._edited_stems
                 and item.burst_id is not None
@@ -2007,6 +2495,7 @@ class CressidaWindow(QMainWindow):
         # HED.png button — only visible when edge map exists
         has_edge = bool(details.edge_map_data)
         self._hed_btn.setVisible(has_edge)
+        self._update_source_buttons(details)
 
         # Edge status message
         if not has_edge:
@@ -2026,6 +2515,9 @@ class CressidaWindow(QMainWindow):
 
         threading.Thread(target=worker, daemon=True).start()
 
+        # Open each file on its best available render: generated/regen first,
+        # then preview, and only edge (HED) as a last resort.
+        self._view_mode = self._best_initial_mode(details)
         self._show_image(details)
         self._load_keywords(details)
 
@@ -2238,6 +2730,9 @@ class CressidaWindow(QMainWindow):
         self._strip.clear()
         self._strip.hide()
         self._hed_btn.setVisible(False)
+        self._raw_btn.setVisible(False)
+        self._jpg_btn.setVisible(False)
+        self._edited_btn.setVisible(False)
         self._trap.hide()
         self._edge_status.hide()
 
@@ -2384,43 +2879,146 @@ class CressidaWindow(QMainWindow):
             )
         self._masks_text.setText("<br><br>".join(lines))
 
+    @staticmethod
+    def _is_zero_value(val) -> bool:
+        """True when a sidecar value is numerically zero (so we hide the line)."""
+        s = str(val).strip().rstrip("%").strip()
+        if not s:
+            return False
+        try:
+            return float(s) == 0.0
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _recipe_section_html(title: str, rows, accent: str) -> str:
+        """One titled block of label/value rows, themed to the app. Empty → ''."""
+        if not rows:
+            return ""
+        out = [
+            f'<div style="color:{BLUE}; font-weight:bold; font-size:9px; '
+            f'letter-spacing:1px; margin-top:7px; '
+            f'border-bottom:1px solid {BG4};">{title.upper()}</div>',
+            '<table width="100%" cellspacing="0" cellpadding="1">',
+        ]
+        for label, value in rows:
+            out.append(
+                f'<tr><td style="color:{FG_DIM}; font-size:10px;">{label}</td>'
+                f'<td align="right" style="color:{accent}; font-size:10px; '
+                f'font-family:Consolas,monospace;">{value}</td></tr>')
+        out.append("</table>")
+        return "".join(out)
+
+    def _recipe_html_from_xmp(self, xmp) -> str:
+        """Elegant grouped ACR recipe: what the upstream editor asked for."""
+        parts = []
+        settings = xmp.settings or {}
+        for title, members in _XMP_GROUPS:
+            rows = []
+            for key, label, unit in members:
+                if key not in settings:
+                    continue
+                raw = str(settings[key]).strip()
+                if self._is_zero_value(raw):
+                    continue
+                if unit == "K":
+                    value = f"{raw} K"
+                elif unit:
+                    value = f"{raw} {unit}"
+                else:
+                    value = raw
+                rows.append((label, value))
+            parts.append(self._recipe_section_html(title, rows, PURPLE))
+
+        # HSL per colour band — only non-zero sat/hue/lum.
+        hsl_rows = []
+        for ch in _HSL_CHANNEL_ORDER:
+            bits = []
+            for adj, tag in ((xmp.sat_adjustments, "sat"),
+                             (xmp.hue_adjustments, "hue"),
+                             (xmp.lum_adjustments, "lum")):
+                v = adj.get(ch)
+                if v is not None and not self._is_zero_value(v):
+                    bits.append(f"{tag} {str(v).strip()}")
+            if bits:
+                hsl_rows.append((ch, " · ".join(bits)))
+        parts.append(self._recipe_section_html("HSL", hsl_rows, PURPLE))
+
+        # Split toning — only when a channel actually carries saturation.
+        st = xmp.split_toning or {}
+        tone_rows = []
+        if not self._is_zero_value(st.get("HighlightSaturation", "0")):
+            hue = str(st.get("HighlightHue", "0")).strip()
+            tone_rows.append(("Highlights",
+                              f"hue {hue}° · sat {str(st['HighlightSaturation']).strip()}"))
+        if not self._is_zero_value(st.get("ShadowSaturation", "0")):
+            hue = str(st.get("ShadowHue", "0")).strip()
+            tone_rows.append(("Shadows",
+                              f"hue {hue}° · sat {str(st['ShadowSaturation']).strip()}"))
+        if not self._is_zero_value(st.get("Balance", "0")):
+            tone_rows.append(("Balance", str(st["Balance"]).strip()))
+        parts.append(self._recipe_section_html("Split Toning", tone_rows, PURPLE))
+
+        return "".join(p for p in parts if p)
+
+    @staticmethod
+    def _fmt_pp3_value(raw: str, unit: str) -> str:
+        if unit == "K":
+            return f"{raw} K"
+        if unit == "EV":
+            try:
+                return f"{float(raw):+.2f} EV"
+            except ValueError:
+                return raw
+        return raw
+
+    def _recipe_html_from_pp3(self, pp3) -> str:
+        """Curated grouped RawTherapee recipe; raw coefficients left out."""
+        by_name = {sec.name: sec.params for sec in pp3.sections}
+
+        def _enabled(name: str) -> bool:
+            params = by_name.get(name)
+            if params is None:
+                return False
+            en = params.get("Enabled")
+            return not (en is not None and en.strip().lower() == "false")
+
+        parts = []
+        for title, members in _PP3_GROUPS:
+            rows = []
+            for sec_name, key, label, unit in members:
+                if not _enabled(sec_name):
+                    continue
+                params = by_name.get(sec_name)
+                if not params or key not in params:
+                    continue
+                raw = str(params[key]).strip()
+                if self._is_zero_value(raw):
+                    continue
+                rows.append((label, self._fmt_pp3_value(raw, unit)))
+            parts.append(self._recipe_section_html(title, rows, YELLOW))
+
+        return "".join(p for p in parts if p)
+
     def _show_sidecars(self, fd: FileRow):
         sidecars = find_sidecars(self.working_dir, fd.stem)
 
+        # ACR / XMP — the editor's intent, rendered as a grouped recipe.
         if "xmp" in sidecars:
-            xmp = parse_xmp(sidecars["xmp"])
-            if xmp.settings:
-                lines = []
-                for label, val in xmp.settings.items():
-                    is_default = val in ("0", "0.0", "+0.0", "0.00", "0",
-                                         "As Shot", "Adobe Standard", "Linear", "False")
-                    color = FG_DIM if is_default else PURPLE
-                    lines.append(f'<span style="color: {color}">{label}: {val}</span>')
-                self._xmp_text.setText("<br>".join(lines))
-                self._sec_xmp.set_has_data(True)
-            else:
-                self._sec_xmp.set_has_data(False)
+            html = self._recipe_html_from_xmp(parse_xmp(sidecars["xmp"]))
+            if html:
+                self._xmp_text.setText(html)
+            self._sec_xmp.set_has_data(bool(html))
         else:
             self._sec_xmp.set_has_data(False)
 
-        recipe_path = sidecars.get("bak") or sidecars.get("pp3")
+        # RawTherapee / PP3 — curated, never .bak.
+        recipe_path = sidecars.get("pp3")
         if recipe_path:
-            pp3 = parse_pp3(recipe_path)
-            if pp3.sections:
-                interesting = pp3.non_default_sections()
-                if interesting:
-                    lines = []
-                    for sec in interesting[:8]:
-                        lines.append(f"<b>[{sec.name}]</b>")
-                        for k, v in list(sec.params.items())[:5]:
-                            if v not in ("0", "0.0", "0.0000", "false", ""):
-                                lines.append(f"  {k} = {v}")
-                    self._recipe_text.setText("<br>".join(lines))
-                    self._sec_recipe.set_has_data(True)
-                else:
-                    self._sec_recipe.set_has_data(False)
-            else:
-                self._sec_recipe.set_has_data(False)
+            html = self._recipe_html_from_pp3(parse_pp3(recipe_path))
+            if html:
+                self._recipe_text.setText(html)
+            self._sec_recipe.set_has_data(bool(html))
         else:
             self._sec_recipe.set_has_data(False)
 
@@ -2451,17 +3049,24 @@ class CressidaWindow(QMainWindow):
         source = ""
 
         if self._view_mode == "generated":
-            pixmap, source = self._try_generated(stem)
+            pixmap, source = self._try_local_generated(stem)
+            if not pixmap: pixmap, source = self._try_edge(fd)
+            if not pixmap: pixmap, source = self._try_preview(fd)
+        elif self._view_mode == "regen":
+            pixmap, source = self._try_regen(stem)
+            if not pixmap: pixmap, source = self._try_local_generated(stem)
             if not pixmap: pixmap, source = self._try_edge(fd)
             if not pixmap: pixmap, source = self._try_preview(fd)
         elif self._view_mode == "edge":
             pixmap, source = self._try_edge(fd)
+            if not pixmap: pixmap, source = self._try_local_generated(stem)
+            if not pixmap: pixmap, source = self._try_regen(stem)
             if not pixmap: pixmap, source = self._try_preview(fd)
-            if not pixmap: pixmap, source = self._try_generated(stem)
         else:
             pixmap, source = self._try_preview(fd)
             if not pixmap: pixmap, source = self._try_edge(fd)
-            if not pixmap: pixmap, source = self._try_generated(stem)
+            if not pixmap: pixmap, source = self._try_local_generated(stem)
+            if not pixmap: pixmap, source = self._try_regen(stem)
 
         if pixmap and not pixmap.isNull():
             self._display_pixmap(pixmap, source)
@@ -2520,7 +3125,7 @@ class CressidaWindow(QMainWindow):
                 pass
         return None, ""
 
-    def _try_generated(self, stem: str):
+    def _try_local_generated(self, stem: str):
         if self.gen_cache:
             path = self.gen_cache.get_latest(stem)
             if path and os.path.isfile(path):
@@ -2529,6 +3134,9 @@ class CressidaWindow(QMainWindow):
                     return _pil_to_qpixmap(img), f"⚡ {os.path.basename(path)}"
                 except Exception:
                     pass
+        return None, ""
+
+    def _try_regen(self, stem: str):
         if self.regens_cache:
             path = self.regens_cache.get_latest(stem)
             if path and os.path.isfile(path):
@@ -2538,6 +3146,12 @@ class CressidaWindow(QMainWindow):
                 except Exception:
                     pass
         return None, ""
+
+    def _try_generated(self, stem: str):
+        pixmap, source = self._try_local_generated(stem)
+        if pixmap:
+            return pixmap, source
+        return self._try_regen(stem)
 
     def _try_edge(self, fd: FileRow):
         if fd.edge_map_data:
@@ -2614,7 +3228,7 @@ class CressidaWindow(QMainWindow):
     # ── View Cycling ─────────────────────────────────────────────────────
 
     def _cycle_view(self):
-        modes = ["preview", "generated", "edge"]
+        modes = ["edge", "generated", "regen"]
         try:
             ci = modes.index(self._view_mode)
         except ValueError:
@@ -2629,21 +3243,68 @@ class CressidaWindow(QMainWindow):
         if self.current_details:
             self._show_image(self.current_details)
 
+    def _best_initial_mode(self, fd: FileRow) -> str:
+        """Preferred view when a file is first opened: generated → regen →
+        preview → edge. HED/edge is only chosen when nothing else exists."""
+        if self.gen_cache and self.gen_cache.has_generation(fd.stem):
+            return "generated"
+        if self.regens_cache and self.regens_cache.has_regen(fd.stem):
+            return "regen"
+        if self._resolve_path(fd.preview_path):
+            return "preview"
+        if fd.edge_map_data:
+            return "edge"
+        return "preview"
+
     def _mode_available(self, mode: str) -> bool:
         fd = self.current_details
         if not fd:
             return False
         if mode == "preview":
-            return bool(fd.preview_path) and os.path.isfile(fd.preview_path)
+            return bool(self._resolve_path(fd.preview_path))
         if mode == "generated":
-            has_gen = bool(self.gen_cache and self.gen_cache.has_generation(fd.stem))
-            has_reg = bool(self.regens_cache and self.regens_cache.has_regen(fd.stem))
-            return has_gen or has_reg
+            return bool(self.gen_cache and self.gen_cache.has_generation(fd.stem))
+        if mode == "regen":
+            return bool(self.regens_cache and self.regens_cache.has_regen(fd.stem))
         if mode == "edge":
             return bool(fd.edge_map_data)
         return False
 
     # ── HED ──────────────────────────────────────────────────────────────
+
+    def _update_source_buttons(self, fd: Optional[FileRow]):
+        stem = fd.stem if fd else ""
+        raw_path = self._raw_path_for(stem)
+        jpg_path = self._jpeg_path_for(stem)
+        edited_path = self._edited_path_for(stem)
+        self._raw_btn.setVisible(bool(raw_path))
+        self._jpg_btn.setVisible(bool(jpg_path))
+        self._edited_btn.setVisible(bool(edited_path))
+        if raw_path:
+            self._raw_btn.setToolTip(f"Open RAW: {raw_path}")
+        if jpg_path:
+            self._jpg_btn.setToolTip(f"Open JPEG: {jpg_path}")
+        if edited_path:
+            self._edited_btn.setToolTip(f"Open Edited: {edited_path}")
+
+    def _open_current_source(self, kind: str):
+        fd = self.current_details
+        if not fd:
+            return
+        if kind == "raw":
+            path = self._raw_path_for(fd.stem)
+        elif kind == "edited":
+            path = self._edited_path_for(fd.stem)
+        else:
+            path = self._jpeg_path_for(fd.stem)
+        if not path:
+            self._log(f"No matching {kind.upper()} file found for {fd.stem}")
+            return
+        ok = QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.abspath(path)))
+        if ok:
+            self._log(f"Opened {kind.upper()}: {os.path.basename(path)}")
+        else:
+            self._log(f"Could not open {path}")
 
     def _on_hed_click(self):
         fd = self.current_details
@@ -2678,6 +3339,7 @@ class CressidaWindow(QMainWindow):
             on_job_done=self._queue_job_done,
             on_job_failed=self._queue_job_failed,
             on_progress=self._queue_progress,
+            on_safeguard_done=self._queue_safeguard_done,
         )
         self.gen_queue.try_load_runware_key()
         return True
@@ -2689,17 +3351,54 @@ class CressidaWindow(QMainWindow):
             return False
         return bool(self.gen_cache and self.gen_cache.has_generation(fd.stem))
 
+    def _selected_stems(self) -> List[str]:
+        """Stems of all currently-selected tree items (in display order)."""
+        out = []
+        for item in self._tree.selectedItems():
+            idx = self._tree.indexOfTopLevelItem(item)
+            if 0 <= idx < len(self._display_items):
+                out.append(self._display_items[idx].stem)
+        return out
+
     def _update_gen_button(self):
         """Update the trapezoid generate control.
 
-        Pre-generation: single yellow-orange "⚡ Generate" trapezoid that
-        intrudes on the HED/edge view. Post-local state (generation exists,
-        actual image shown): two segments — Generate (yellow-orange, left)
-        and Regen (green, right) — folding with glow when not hovered.
+        Multi-select (2+ rows): switches to Safeguard mode — Generate greyed,
+        right segment becomes ☣ Safeguard (toxic-green), no folding.
+
+        Single-select (normal): pre-gen single yellow-orange ⚡ Generate;
+        post-local-gen dual Generate|Regen folding with glow.
         """
         fd = self.current_details
         if not fd:
             self._trap.hide()
+            return
+
+        # Multi-select → Safeguard mode only for selected rows with matching
+        # top-level select/ JPEG originals. Others are swallowed/skipped: VAE
+        # perturbation is impossible when the original JPEG is not present.
+        sel_stems = self._selected_stems()
+        if len(sel_stems) >= 2:
+            matched = [st for st in sel_stems
+                       if self._jpeg_path_for(st) and not self._is_safeguarded(st)]
+            if matched:
+                self._trap.set_state("dual", gen_enabled=False,
+                                     regen_enabled=True, safeguard=True)
+                self._trap.set_safeguard_text(f"☣ Safeguard matched {len(matched)}")
+                self._trap.setToolTip(
+                    f"Safeguard matched {len(matched)} JPEG(s) in select/.\n"
+                    f"Selected rows without select/<stem>.jpg|jpeg are swallowed/skipped.\n"
+                    f"Already-protected files are skipped.")
+            else:
+                self._trap.set_state("dual", gen_enabled=False,
+                                     regen_enabled=False, safeguard=False)
+                self._trap.setToolTip(
+                    "No selected rows have matching JPEG originals in select/.\n"
+                    "Generate/Regen are disabled during multi-select; Safeguard "
+                    "requires select/<stem>.jpg|jpeg.")
+            self._trap.show()
+            self._position_trap()
+            self._update_queue_ui()
             return
 
         can_gen = bool(fd.edge_map_data and fd.caption)
@@ -2707,11 +3406,8 @@ class CressidaWindow(QMainWindow):
         has_key = bool(self.gen_queue and self.gen_queue.has_runware_key())
 
         if has_gen:
-            # Regen only needs a key when actually clicked (we prompt then),
-            # so keep it clickable; Generate keeps working as long as
-            # edge map + caption exist.
             self._trap.set_state("dual", gen_enabled=can_gen,
-                                 regen_enabled=True)
+                                 regen_enabled=True, safeguard=False)
             self._trap.setToolTip(
                 "⚡ Generate: another local SD 1.5 version (G)\n"
                 "↻ Regen: send latest generation to Runware (R / Enter)"
@@ -2719,7 +3415,7 @@ class CressidaWindow(QMainWindow):
             self._trap.show()
         elif can_gen:
             self._trap.set_state("single", gen_enabled=True,
-                                 regen_enabled=False)
+                                 regen_enabled=False, safeguard=False)
             self._trap.setToolTip("Generate (local SD 1.5) — works from "
                                   "HED edge map + caption (G)")
             self._trap.show()
@@ -2727,8 +3423,6 @@ class CressidaWindow(QMainWindow):
             self._trap.hide()
 
         self._position_trap()
-
-        # Version labels
         self._update_queue_ui()
 
     def _do_generate(self):
@@ -2837,6 +3531,82 @@ class CressidaWindow(QMainWindow):
         if ok:
             self._log(f"Regen queued for {fd.stem}")
 
+    def _do_safeguard(self):
+        """Safeguard: poison all selected images via VAE-adversarial perturbation.
+
+        For each selected stem that is NOT already safeguarded:
+          - its select/<file> original is moved to select/backup/<file>
+          - a perturbed copy is written to select/<file> in its place
+        Already-protected files (in both folders) are silently skipped.
+        No restore - the user can manually copy back from select/backup.
+        """
+        if not self._ensure_gen() or not self.gen_queue:
+            return
+        stems = self._selected_stems()
+        if len(stems) < 2:
+            self._log("Select 2+ images to Safeguard")
+            return
+
+        sel_dir = self._safeguard_dir()
+        backup_dir = self._safeguard_backup_dir()
+        if not os.path.isdir(sel_dir):
+            self._log("No select/ folder - put images to poison there first")
+            return
+
+        os.makedirs(backup_dir, exist_ok=True)
+        queued = 0
+        skipped = 0
+        for stem in stems:
+            if self._is_safeguarded(stem):
+                skipped += 1
+                continue
+            source = self._jpeg_path_for(stem)
+            if not source:
+                skipped += 1
+                continue
+            fname = os.path.basename(source)
+            backup = os.path.join(backup_dir, fname)
+            self.gen_queue.enqueue_safeguard(stem, source, backup)
+            queued += 1
+
+        if skipped:
+            self._log(f"Swallowed/skipped {skipped} selected row(s) with no usable select/ JPEG or already protected")
+        if queued:
+            self._log(f"Safeguard queued {queued} matched JPEG image(s)")
+        else:
+            self._log("Nothing to safeguard")
+
+    def _on_safeguard_done(self, stem: str):
+        """A safeguard job finished: refresh the icon + trigger the flash."""
+        for i, item in enumerate(self._display_items):
+            if item.stem == stem:
+                ti = self._tree.topLevelItem(i)
+                if ti:
+                    ti.setText(2, self._gen_mark_for(stem))
+                break
+        self._flash.start(stem, T_TOXIC_2)
+        self._run_flash_animation(stem)
+
+    def _run_flash_animation(self, stem: str):
+        """Drive the flash delegate animation: 6 pulses over ~1s."""
+        interval = 170
+
+        def step():
+            row = next((i for i, it in enumerate(self._display_items)
+                        if it.stem == stem), -1)
+            ti = self._tree.topLevelItem(row) if row >= 0 else None
+            if ti is not None:
+                rect = self._tree.visualRect(self._tree.model().index(row, 0))
+                self._tree.viewport().update(rect)
+            still_going = self._flash.step(stem)
+            if still_going:
+                QTimer.singleShot(interval, step)
+            elif ti is not None and row >= 0:
+                rect = self._tree.visualRect(self._tree.model().index(row, 0))
+                self._tree.viewport().update(rect)
+
+        step()
+
     def _prompt_runware_key(self):
         """Minimal key dialog — Enter to submit, memory only, no checkbox."""
         dlg = QDialog(self)
@@ -2892,37 +3662,26 @@ class CressidaWindow(QMainWindow):
         label = "Runware" if backend == "runware" else "local"
         self._log(f"✓ Done ({label}): {os.path.basename(path)}")
 
+    def _queue_safeguard_done(self, stem: str):
+        """Safeguard job finished on the worker thread — emit to main thread."""
+        self._sig.safeguard_done.emit(stem)
+
     # ── Completion flash — row pulses orange (generate) / green (regen) ──
     #    Flashes the label/name cell in the left tree even when that row is
     #    not currently selected. Colours match the trapezoid segments.
 
     def _on_gen_flash(self, stem: str, backend: str):
-        color = QColor(T_GREEN_2) if backend == "runware" else QColor(T_YELLOW_2)
-        pulses = 6           # 3 on/off cycles
-        interval = 170
+        """Completion flash: font-scale-up + colored glow on the row.
 
-        def step(count=[0]):
-            # re-locate the row each pulse — list may have re-sorted
-            row = next((i for i, it in enumerate(self._display_items)
-                        if it.stem == stem), -1)
-            if row < 0:
-                return
-            ti = self._tree.topLevelItem(row)
-            if not ti:
-                return
-            base = QColor(BG3 if row % 2 == 0 else BG2)
-            if count[0] >= pulses:
-                ti.setBackground(0, base)
-                ti.setBackground(1, QBrush())
-                ti.setBackground(2, QBrush())
-                return
-            on = count[0] % 2 == 0
-            for col in range(3):
-                ti.setBackground(col, color if on else base)
-            count[0] += 1
-            QTimer.singleShot(interval, step)
-
-        step()
+        Uses the flash delegate so the animation is visible even on the
+        selected row (which previously swallowed setBackground flashes via
+        the ::item:selected stylesheet). The name text scales up to 1.25x
+        then eases back over ~1s, with a colored glow pulsing on/off -
+        visible out of the corner of your eye.
+        """
+        color_hex = T_GREEN_2 if backend == "runware" else T_YELLOW_2
+        self._flash.start(stem, color_hex)
+        self._run_flash_animation(stem)
 
     def _queue_job_failed(self, stem: str, error: str):
         self._sig.gen_error.emit(f"{stem}: {error}")
@@ -2933,7 +3692,7 @@ class CressidaWindow(QMainWindow):
     def _on_gen_done(self, path: str, backend: str):
         fd = self.current_details
         if fd:
-            self._view_mode = "generated"
+            self._view_mode = "regen" if backend == "runware" else "generated"
             self._show_image(fd)
             # Thumbnail strip bug fix: re-discover related images NOW so the
             # new generation shows without clicking off/on the file.
@@ -2972,7 +3731,10 @@ class CressidaWindow(QMainWindow):
             self._cfg_slider.setValue(int(p["cfg"] * 100))
 
     def _unload_generator(self):
-        if self.generator and self.generator.is_loaded():
+        if self.gen_queue:
+            self.gen_queue.unload()
+            self._log("Models unloaded")
+        elif self.generator and self.generator.is_loaded():
             self.generator.unload()
             self._log("Models unloaded")
 
@@ -2989,7 +3751,9 @@ class CressidaWindow(QMainWindow):
             return ct
 
     def closeEvent(self, event):
-        if self.generator and self.generator.is_loaded():
+        if self.gen_queue:
+            self.gen_queue.unload()
+        elif self.generator and self.generator.is_loaded():
             self.generator.unload()
         if self.db:
             self.db.close()

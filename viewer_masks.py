@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-cressida_masks.py — Mask File Discovery & Multi-Image Support
+viewer_masks.py — Mask File Discovery & Multi-Image Support  (Locusta 2.0.0)
 AGPL v3 · ArcticWinter
 
 Discovers related mask files, edit outputs, generated images, etc.
@@ -111,26 +111,10 @@ def discover_related(working_dir: str, stem: str) -> List[RelatedImage]:
             if base.lower().endswith((".jpg", ".jpeg", ".png", ".tif", ".tiff")):
                 _add(full, "edited output", "output", 20, is_edited=True)
 
-    # ── 4. PP3 Recipes ──────────────────────────────────────────────────
-    recipes_dir = os.path.join(working_dir, "edits", "recipes")
-    if os.path.isdir(recipes_dir):
-        pp3 = os.path.join(recipes_dir, f"{stem}.pp3")
-        if os.path.isfile(pp3):
-            _add(pp3, "recipe (.pp3)", "recipe", 30)
-
-    # ── 5. XMP / BAK Sidecars ───────────────────────────────────────────
-    raws_dir = os.path.join(working_dir, "editing", "raws")
-    for subdir in [working_dir, raws_dir]:
-        if not os.path.isdir(subdir):
-            continue
-        for ext in [".xmp"]:
-            p = os.path.join(subdir, f"{stem}{ext}")
-            if os.path.isfile(p):
-                _add(p, "sidecar (.xmp)", "xmp", 40)
-        for suffix in ["_backup.bak", ".bak"]:
-            p = os.path.join(subdir, f"{stem}{suffix}")
-            if os.path.isfile(p):
-                _add(p, "backup (.bak)", "bak", 41)
+    # ── 4. Sidecars (.pp3 / .xmp / .bak) are intentionally NOT added to the
+    #       thumbnail strip. They render only in the side panel (see
+    #       ViewerWindow._show_sidecars). Keeping them out of the strip also
+    #       keeps them out of the central viewer, which is fed by strip clicks.
 
     # ── 6. Generated (old location) ─────────────────────────────────────
     gen_dir = os.path.join(working_dir, "generated")

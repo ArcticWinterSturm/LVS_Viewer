@@ -1,23 +1,44 @@
 #!/usr/bin/env python3
 """
-cressida_installer.py — Cressida Viewer Installer
+LVS_viewer_install.py — LVS Viewer Installer
 AGPL v3 · ArcticWinter
 
-Downloads ONLY what the viewer needs:
-  pip:  PyQt6, Pillow, torch+CUDA, torchvision+CUDA, diffusers, transformers,
-        accelerate, safetensors, huggingface_hub
-  AI:   SD 1.5 (4.2 GB), ControlNet softedge (1.4 GB), Hyper-SD LoRA (67 MB)
-  NOT:  Florence-2, CLIP, model.pt, HED weights (those are ingest pipeline)
+Hardened installer for the LVS Viewer. Renamed from cressida_installer.
 
-Download chain: aria2c (16 connections, live progress) → curl → urllib
-After install: creates transfer .7z for PC #2 (extract + run = no downloads).
+What this installer downloads (PC #1 / "online" install):
+  pip:  PyQt6, Pillow, torch+CUDA, torchvision+CUDA, diffusers, transformers,
+        accelerate, safetensors, huggingface_hub, peft
+  AI:   SD 1.5 (~4.2 GB), ControlNet softedge (~1.4 GB), Hyper-SD LoRA (~67 MB)
+
+Download chain: aria2c (16 connections, live progress) → curl → urllib.
+PyTorch CUDA wheels are fetched via aria2/curl/urllib (resumable), never pip's
+downloader, so an interrupted run resumes from downloads\\wheels.
+
+Transfer to PC #2 — the archive is now a PURE BINARY PAYLOAD:
+  • .hf-cache/hub/...           (all AI models, no re-download)
+  • venv/Lib/site-packages/...  (torch / PyQt6 / diffusers / ... — no re-download)
+  • _transfer_meta.json         (Python version + platform, so PC #2 can detect mismatches)
+It deliberately does NOT carry app source, logs, .txt mirrors, the installer
+script, or launchers — those are small text files you copy over yourself. The
+old design zipped editable .txt/.py files with -ssw (compress-open-files), which
+was the root cause of the recurring "Data Error : cressida_installer.txt" CRC
+corruption. This version removes -ssw, ships only binaries, and TESTS every
+archive with `7z t` before trusting it.
+
+PC #2 workflow:
+  1. Copy these next to the .7z parts (manually, they are tiny text files):
+        LVS_viewer_install.py, LVS_viewer_install.bat, LVS_Viewer.bat,
+        viewer_gui.py, viewer_cli.py + viewer_*.py app modules / .ui / .qss
+  2. Double-click LVS_viewer_install.bat.
+     → creates a fresh venv, merges the payload's site-packages into it,
+       merges the HF cache, verifies everything imports. No large downloads.
 
 Usage:
-    python cressida_installer.py              # full install
-    python cressida_installer.py --audit      # report what's present
-    python cressida_installer.py --packages   # pip only
-    python cressida_installer.py --models     # models only
-    python cressida_installer.py --package    # create transfer archive
+    python LVS_viewer_install.py              # full install
+    python LVS_viewer_install.py --audit      # report what's present
+    python LVS_viewer_install.py --packages   # pip only
+    python LVS_viewer_install.py --models     # models only
+    python LVS_viewer_install.py --package    # create transfer archive
 """
 
 from __future__ import annotations
@@ -25,6 +46,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hashlib
+import json
 import os
 import platform
 import re
@@ -36,7 +58,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-# Reconfigure stdout/stderr to use UTF-8 with replacement for invalid characters
+# Reconfigure stdout/stderr to use UTF-8 with replacement for invalid characters.
 if hasattr(sys.stdout, "reconfigure"):
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -52,19 +74,37 @@ if hasattr(sys.stderr, "reconfigure"):
 
 REAL_SCRIPT_DIR = Path(__file__).resolve().parent
 RUN_DIR = Path.cwd().resolve()
-APP_FOLDER_NAME = "Cressida"
+APP_FOLDER_NAME = "LVS_Viewer"
+
+VERSION = "2.0.0-lvs-venv-transfer"
+
+# Module-level (immutable) constants.
+# NOTE: these used to be mutable class attributes (a set and a list), which is a
+# classic Python anti-pattern (mutable class-level state shared across all
+# instances). They are now immutable tuples at module scope.
+TORCH_PKGS: Tuple[str, ...] = ("torch", "torchvision")
+
+CUDA_INDEXES: Tuple[Tuple[str, str], ...] = (
+    ("cu126", "https://download.pytorch.org/whl/cu126"),
+    ("cu128", "https://download.pytorch.org/whl/cu128"),
+    ("cu124", "https://download.pytorch.org/whl/cu124"),
+    ("cu121", "https://download.pytorch.org/whl/cu121"),
+)
+
 
 def _choose_install_dir() -> Path:
-    """Install into a sub-folder of the directory the installer is run from.
+    """Install directly into the directory the installer is run from.
 
-    Set CRESSIDA_INSTALL_DIR to override. By default this ALWAYS uses
-    ./Cressida under the current working directory, including when launched
-    from a folder already named cressida. This keeps installer output contained.
+    Set LVS_INSTALL_DIR to override. By default this uses the current working
+    directory itself. That means venv, .hf-cache, downloads, launchers, and
+    transfer archives are created/detected in the folder where the user runs
+    LVS_viewer_install.bat / python installer from.
     """
-    override = os.environ.get("CRESSIDA_INSTALL_DIR", "").strip()
+    override = os.environ.get("LVS_INSTALL_DIR", os.environ.get("CRESSIDA_INSTALL_DIR", "")).strip()
     if override:
         return Path(override).expanduser().resolve()
-    return (RUN_DIR / APP_FOLDER_NAME).resolve()
+    return RUN_DIR
+
 
 SCRIPT_DIR = _choose_install_dir()
 if platform.system() == "Windows":
@@ -75,14 +115,24 @@ VENV_DIR = SCRIPT_DIR / "venv"
 HF_CACHE = SCRIPT_DIR / ".hf-cache"
 DL_DIR = SCRIPT_DIR / "downloads"
 
+
+def _site_packages_rel() -> Path:
+    """Relative path of the venv site-packages dir (platform-aware)."""
+    if platform.system() == "Windows":
+        return Path("venv") / "Lib" / "site-packages"
+    py = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    return Path("venv") / "lib" / py / "site-packages"
+
+
+SITE_PKG_REL = _site_packages_rel()
+SITE_PKG_DIR = SCRIPT_DIR / SITE_PKG_REL
+
 for d in (SCRIPT_DIR, HF_CACHE, DL_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 os.environ["HF_HOME"] = str(HF_CACHE)
 os.environ["HF_HUB_CACHE"] = str(HF_CACHE / "hub")
 os.environ["TRANSFORMERS_CACHE"] = str(HF_CACHE / "transformers")
-
-VERSION = "1.0.4-win-clean-archive-no-delete"
 
 # ── Manifest ────────────────────────────────────────────────────────────
 
@@ -162,6 +212,53 @@ def is_admin() -> bool:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
+
+
+def _detect_nvidia_gpu_names() -> List[str]:
+    """Detect NVIDIA adapters even when nvidia-smi is missing from PATH."""
+    names: List[str] = []
+
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        try:
+            r = _run([smi, "--query-gpu=name", "--format=csv,noheader"],
+                     capture_output=True, text=True, timeout=15, check=False)
+            if r.returncode == 0:
+                names += [x.strip() for x in r.stdout.splitlines() if x.strip()]
+        except Exception:
+            pass
+
+    if platform.system() == "Windows":
+        probes = [
+            ["wmic", "path", "win32_VideoController", "get", "name"],
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+             "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }"],
+        ]
+        for cmd in probes:
+            try:
+                r = _run(cmd, capture_output=True, text=True, timeout=20, check=False)
+                if r.returncode == 0 and r.stdout:
+                    for line in r.stdout.splitlines():
+                        line = line.strip()
+                        if line and line.lower() != "name" and "nvidia" in line.lower():
+                            names.append(line)
+            except Exception:
+                pass
+            if names:
+                break
+
+    out: List[str] = []
+    seen = set()
+    for n in names:
+        k = n.lower()
+        if k not in seen:
+            seen.add(k)
+            out.append(n)
+    return out
+
+
+def _has_nvidia_gpu() -> bool:
+    return bool(_detect_nvidia_gpu_names())
 
 def _run(cmd, **kw):
     env = os.environ.copy()
@@ -244,7 +341,7 @@ def _get_remote_size(url: str) -> int:
     try:
         from urllib.request import urlopen, Request
         req = Request(url, method="HEAD")
-        req.add_header("User-Agent", "cressida-installer/1.0")
+        req.add_header("User-Agent", "lvs-installer/2.0")
         with urlopen(req, timeout=30) as resp:
             cl = resp.headers.get("Content-Length")
             if cl:
@@ -295,13 +392,7 @@ def _show_step(current: int, total: int, label: str = "", prefix: str = "    "):
 
 
 def _run_streaming(cmd, label: str, timeout: int = 7200, cwd: Optional[Path] = None, parse_percent: bool = False) -> Tuple[int, str]:
-    """Run a command with a single clean status line.
-
-    Important: pip and winget output is not reliably parseable when piped on
-    Windows. We therefore show a spinner and the latest meaningful message by
-    default. Percent parsing is only enabled for tools such as 7-Zip that emit
-    plain `NN%` progress, not for pip package names like `torch-...%2Bcu126`.
-    """
+    """Run a command with a single clean status line."""
     import queue
     import threading
 
@@ -320,7 +411,7 @@ def _run_streaming(cmd, label: str, timeout: int = 7200, cwd: Optional[Path] = N
             cwd=str(cwd) if cwd else None, env=env
         )
     except Exception as e:
-        print(f"\r    ✗ {label}: {e}                                     ")
+        print(f"\r    \u2717 {label}: {e}                                     ")
         return -1, str(e)
 
     q: "queue.Queue[Optional[str]]" = queue.Queue()
@@ -364,8 +455,6 @@ def _run_streaming(cmd, label: str, timeout: int = 7200, cwd: Optional[Path] = N
             if cleaned:
                 last = cleaned
                 if parse_percent:
-                    # Only accept normal progress percentages, not URL escapes
-                    # such as torch-2.12.0%2Bcu126.
                     matches = re.findall(r"(?<![A-Za-z0-9_.-])(\d{1,3})%(?![A-Za-z0-9])", cleaned)
                     if matches:
                         pct_seen = max(0, min(100, int(matches[-1])))
@@ -376,7 +465,7 @@ def _run_streaming(cmd, label: str, timeout: int = 7200, cwd: Optional[Path] = N
             if pct_seen is not None:
                 bw = 25
                 filled = pct_seen * bw // 100
-                bar = "█" * filled + "░" * (bw - filled)
+                bar = "\u2588" * filled + "\u2591" * (bw - filled)
                 sys.stdout.write(f"\r    [{bar}] {pct_seen:3d}% {label}: {last[:64]:<64}")
             else:
                 spin = spinner[elapsed % len(spinner)]
@@ -389,7 +478,7 @@ def _run_streaming(cmd, label: str, timeout: int = 7200, cwd: Optional[Path] = N
             break
         if time.time() - start > timeout:
             proc.kill()
-            print(f"\r    ✗ {label}: timed out after {timeout}s{'':<60}")
+            print(f"\r    \u2717 {label}: timed out after {timeout}s{'':<60}")
             return -9, last
 
     rc = proc.wait()
@@ -402,7 +491,7 @@ def _run_passthrough(cmd, label: str, timeout: int = 7200, cwd: Optional[Path] =
     env = os.environ.copy()
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PYTHONUTF8", "1")
-    print(f"    → {label}")
+    print(f"    \u2192 {label}")
     try:
         r = subprocess.run(
             cmd, stdin=subprocess.DEVNULL, cwd=str(cwd) if cwd else None,
@@ -410,22 +499,28 @@ def _run_passthrough(cmd, label: str, timeout: int = 7200, cwd: Optional[Path] =
         )
         return r.returncode, ""
     except subprocess.TimeoutExpired:
-        print(f"    ✗ {label}: timed out after {timeout}s")
+        print(f"    \u2717 {label}: timed out after {timeout}s")
         return -9, "timeout"
     except Exception as e:
-        print(f"    ✗ {label}: {e}")
+        print(f"    \u2717 {label}: {e}")
         return -1, str(e)
 
 
-def _run_quiet_spinner(cmd, label: str, timeout: int = 7200, cwd: Optional[Path] = None) -> Tuple[int, str]:
-    """Run noisy tools quietly with a clean Hermes-style status line."""
+def _run_quiet_spinner(cmd, label: str, timeout: int = 7200, cwd: Optional[Path] = None, size_glob: Optional[str] = None) -> Tuple[int, str]:
+    """Run noisy tools quietly with a clean Hermes-style status line.
+
+    If `size_glob` is set (a glob like "out.7z*"), the spinner additionally
+    monitors the total size of matching files in `cwd` and reports MB/s +
+    current size — used so archive compression shows throughput instead of a
+    bare elapsed timer.
+    """
     import queue
     import threading
 
     env = os.environ.copy()
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PYTHONUTF8", "1")
-    spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    spinner = "\u280b\u280c\u2807\u2838\u283c\u2834\u2826\u2827\u2807\u280f"
     start = time.time()
     try:
         proc = subprocess.Popen(
@@ -433,7 +528,7 @@ def _run_quiet_spinner(cmd, label: str, timeout: int = 7200, cwd: Optional[Path]
             text=True, encoding="utf-8", errors="replace", cwd=str(cwd) if cwd else None, env=env
         )
     except Exception as e:
-        print(f"    ✗ {label}: {e}")
+        print(f"    \u2717 {label}: {e}")
         return -1, str(e)
 
     q: "queue.Queue[Optional[str]]" = queue.Queue()
@@ -449,6 +544,21 @@ def _run_quiet_spinner(cmd, label: str, timeout: int = 7200, cwd: Optional[Path]
     threading.Thread(target=_reader, daemon=True).start()
     tail = ""
     done = False
+
+    def _size_total() -> int:
+        if not size_glob or cwd is None:
+            return 0
+        tot = 0
+        for p in Path(cwd).glob(size_glob):
+            try:
+                tot += p.stat().st_size
+            except OSError:
+                pass
+        return tot
+
+    # Rolling window for compression throughput.
+    sz_samples: List[Tuple[float, int]] = []
+
     while True:
         try:
             item = q.get(timeout=0.2)
@@ -459,26 +569,41 @@ def _run_quiet_spinner(cmd, label: str, timeout: int = 7200, cwd: Optional[Path]
         elif item:
             clean = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", item).strip()
             if clean:
-                # Keep useful final output, but avoid 7z per-file spam in display.
-                if not clean.startswith(("A ", "Compressing ", "Extracting ")):
+                if not clean.startswith(("A ", "Compressing ", "Extracting ", "Testing ", "U - ", "I - ")):
                     tail = clean[-70:]
-        elapsed = int(time.time() - start)
+        now = time.time()
+        elapsed = int(now - start)
         spin = spinner[elapsed % len(spinner)]
-        sys.stdout.write(f"\r    {spin} {label}  elapsed {elapsed//60:02d}:{elapsed%60:02d}  {tail[:70]:<70}")
+        if size_glob and cwd is not None:
+            cur = _size_total()
+            sz_samples.append((now, cur))
+            cutoff = now - 15
+            sz_samples[:] = [(t, s) for t, s in sz_samples if t > cutoff]
+            if len(sz_samples) >= 2:
+                dt = sz_samples[-1][0] - sz_samples[0][0]
+                ds = sz_samples[-1][1] - sz_samples[0][1]
+                rate = ds / max(dt, 0.01)
+            else:
+                rate = cur / max(now - start, 0.01)
+            sys.stdout.write(
+                f"\r    {spin} {label}  {human(cur)}  {human(rate)}/s  "
+                f"elapsed {elapsed//60:02d}:{elapsed%60:02d}  {tail[:40]:<40}")
+        else:
+            sys.stdout.write(f"\r    {spin} {label}  elapsed {elapsed//60:02d}:{elapsed%60:02d}  {tail[:70]:<70}")
         sys.stdout.flush()
         if proc.poll() is not None and done:
             break
-        if time.time() - start > timeout:
+        if now - start > timeout:
             proc.kill()
-            print(f"\r    ✗ {label}: timed out after {timeout}s{'':<80}")
+            print(f"\r    \u2717 {label}: timed out after {timeout}s{'':<80}")
             return -9, tail
 
     rc = proc.wait()
     print("\r" + " " * 150 + "\r", end="")
     if rc == 0:
-        print(f"    ✓ {label}")
+        print(f"    \u2713 {label}")
     else:
-        print(f"    ✗ {label} failed (exit {rc}) {tail[:90]}")
+        print(f"    \u2717 {label} failed (exit {rc}) {tail[:90]}")
     return rc, tail
 
 
@@ -495,15 +620,11 @@ def _safe_rmtree(path: Path):
 
 
 def _monitor_download(proc, dest: Path, total: int) -> int:
-    """Watch file size while an external downloader process runs.
-
-    Returns final file size if successful, or 0 on failure.
-    """
+    """Watch file size while an external downloader process runs."""
     t0 = time.time()
     last_sz = -1
     stall = 0
-    # Rolling window for speed (last ~20 s)
-    samples: list[tuple[float, int]] = []
+    samples: List[Tuple[float, int]] = []
 
     while proc.poll() is None:
         sz = 0
@@ -517,7 +638,6 @@ def _monitor_download(proc, dest: Path, total: int) -> int:
 
         if sz > 0:
             samples.append((now, sz))
-            # keep last 20 s
             cutoff = now - 20
             samples[:] = [(t, s) for t, s in samples if t > cutoff]
             if len(samples) >= 2:
@@ -538,8 +658,7 @@ def _monitor_download(proc, dest: Path, total: int) -> int:
             stall = 0
             last_sz = sz
 
-        # 360 iters × 0.5 s = 180 s stall → kill
-        if stall > 360:
+        if stall > 360:  # ~180 s stall -> kill
             proc.terminate()
             break
 
@@ -566,15 +685,13 @@ def _monitor_download(proc, dest: Path, total: int) -> int:
 
 # ── aria2c ────────────────────────────────────────────────────────────
 
-def _aria2c(url: str, dest: Path) -> Tuple[bool, int]:
+def _aria2c(url: str, dest: Path, total: int) -> Tuple[bool, int]:
     """Download via aria2c using aria2's own real progress.
 
-    Do NOT monitor dest.stat().st_size here. On Windows/aria2 a partially
-    downloaded file can have its final logical size while the .aria2 control file
-    tracks what is actually complete. Watching file size produces fake 30 GB/s
-    and can mark incomplete wheels as complete.
+    Do NOT monitor dest.stat().st_size here — on Windows/aria2 a partially
+    downloaded file can have its final logical size while the .aria2 control
+    file tracks what is actually complete.
     """
-    total = _get_remote_size(url)
     ctrl = Path(str(dest) + ".aria2")
     cmd = [
         "aria2c",
@@ -618,7 +735,6 @@ def _aria2c(url: str, dest: Path) -> Tuple[bool, int]:
     elif r.returncode != 0:
         print(f"    aria2c: exit {r.returncode}")
 
-    # Only clean up tiny obvious error pages, never large partial wheels/models.
     if dest.exists() and dest.stat().st_size < 4096:
         for p in dest.parent.glob(dest.name + "*"):
             try:
@@ -629,9 +745,8 @@ def _aria2c(url: str, dest: Path) -> Tuple[bool, int]:
 
 # ── curl ──────────────────────────────────────────────────────────────
 
-def _curl(url: str, dest: Path) -> Tuple[bool, int]:
+def _curl(url: str, dest: Path, total: int) -> Tuple[bool, int]:
     """Download via curl with our own progress bar."""
-    total = _get_remote_size(url)
     cmd = [
         "curl", "-fSL", "-C", "-", "--retry", "3",
         "--connect-timeout", "30", "--max-time", "7200",
@@ -659,7 +774,6 @@ def _curl(url: str, dest: Path) -> Tuple[bool, int]:
     except Exception:
         pass
 
-    # Only clean up if tiny (potential error page)
     if dest.exists() and dest.stat().st_size < 4096:
         try:
             dest.unlink()
@@ -671,16 +785,15 @@ def _curl(url: str, dest: Path) -> Tuple[bool, int]:
 
 # ── urllib ────────────────────────────────────────────────────────────
 
-def _urllib_dl(url: str, dest: Path) -> Tuple[bool, int]:
+def _urllib_dl(url: str, dest: Path, total: int) -> Tuple[bool, int]:
     """Download via urllib with progress bar and resume support."""
     from urllib.request import Request, urlopen
     import urllib.error
 
-    total = _get_remote_size(url)
     curr_sz = 0
     mode = "wb"
     req = Request(url)
-    req.add_header("User-Agent", "cressida-installer/1.0")
+    req.add_header("User-Agent", "lvs-installer/2.0")
 
     if dest.exists() and dest.stat().st_size > 0:
         curr_sz = dest.stat().st_size
@@ -696,12 +809,12 @@ def _urllib_dl(url: str, dest: Path) -> Tuple[bool, int]:
         except urllib.error.HTTPError as e:
             if e.code == 416:
                 req = Request(url)
-                req.add_header("User-Agent", "cressida-installer/1.0")
+                req.add_header("User-Agent", "lvs-installer/2.0")
                 resp = urlopen(req, timeout=600)
                 mode = "wb"
                 curr_sz = 0
             else:
-                raise e
+                raise
 
         if resp.status == 200 and mode == "ab":
             mode = "wb"
@@ -745,36 +858,32 @@ def _urllib_dl(url: str, dest: Path) -> Tuple[bool, int]:
 # ── dispatcher ────────────────────────────────────────────────────────
 
 def download_file(url: str, dest: Path) -> Tuple[bool, int, str]:
-    """Try aria2c → curl → urllib. Returns (ok, bytes, method_name)."""
+    """Try aria2c -> curl -> urllib. Returns (ok, bytes, method_name).
+
+    The remote size is resolved ONCE here and passed to each downloader so we
+    don't fire redundant HEAD requests (which also reduces flakiness).
+    """
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     expected_size = _get_remote_size(url)
-    
     aria2_ctrl = Path(str(dest) + ".aria2")
 
-    # Check if already complete. If a .aria2 control file exists, the download is
-    # NOT complete even when the wheel/model file has its final logical size.
-    # aria2 must be allowed to resume/verify it.
     if dest.exists() and expected_size > 0 and dest.stat().st_size == expected_size and not aria2_ctrl.exists():
         return True, expected_size, "cached"
     if aria2_ctrl.exists():
         print(f"    Resuming partial download: {dest.name}")
 
-    # If Content-Length is unknown, do not blindly trust downloads/ files.
-    # Re-run the downloader so it can resume/validate instead of planting a
-    # possibly partial file into the HF cache.
-
     if shutil.which("aria2c"):
-        ok, sz = _aria2c(url, dest)
+        ok, sz = _aria2c(url, dest, expected_size)
         if ok:
             return True, sz, "aria2c"
 
     if shutil.which("curl"):
-        ok, sz = _curl(url, dest)
+        ok, sz = _curl(url, dest, expected_size)
         if ok:
             return True, sz, "curl"
 
-    ok, sz = _urllib_dl(url, dest)
+    ok, sz = _urllib_dl(url, dest, expected_size)
     if ok:
         return True, sz, "urllib"
 
@@ -802,7 +911,7 @@ def _select_pytorch_wheel_url(package: str, index_url: str) -> Optional[Tuple[st
     py_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
     plat = _wheel_platform_tag()
     page_url = f"{index_url.rstrip('/')}/{package}/"
-    req = Request(page_url, headers={"User-Agent": "cressida-installer/1.0"})
+    req = Request(page_url, headers={"User-Agent": "lvs-installer/2.0"})
     try:
         with urlopen(req, timeout=60) as resp:
             text = resp.read().decode("utf-8", errors="replace")
@@ -846,9 +955,9 @@ def _resumable_download_wheel(package: str, index_url: str, dest_dir: Path) -> O
     print(f"    {package}: {fname}")
     ok, sz, method = download_file(url, dest)
     if not ok:
-        print(f"    ✗ {package} wheel download failed")
+        print(f"    \u2717 {package} wheel download failed")
         return None
-    print(f"    ✓ {package} wheel ready: {human(sz)} via {method}")
+    print(f"    \u2713 {package} wheel ready: {human(sz)} via {method}")
     return dest
 
 
@@ -858,14 +967,12 @@ def plant_hf(local: Path, model_id: str, filename: str):
     root = HF_CACHE / "hub" / f"models--{slug}"
     blobs = root / "blobs"
     refs = root / "refs"
-    
-    # Check if refs/main exists and contains a snapshot directory name
+
     rf = refs / "main"
     snap_dir_name = "main"
     if rf.exists():
         try:
             val = rf.read_text(encoding="utf-8").strip()
-            # If it looks like a git commit hash (40 hex chars)
             if len(val) == 40 and all(c in "0123456789abcdef" for c in val):
                 snap_dir_name = val
         except Exception:
@@ -883,8 +990,7 @@ def plant_hf(local: Path, model_id: str, filename: str):
 
     fh = sha256_file(local)
     blob = blobs / fh
-    
-    # Use hard link or copy
+
     if not blob.exists():
         try:
             os.link(str(local), str(blob))
@@ -907,6 +1013,40 @@ def plant_hf(local: Path, model_id: str, filename: str):
         pass
 
 
+def _merge_tree_counted(src: Path, dst: Path) -> Tuple[int, int]:
+    """Merge src into dst, returning (files_copied, files_failed).
+
+    Unlike the silent _merge_tree, this reports counts so the critical
+    site-packages merge can surface failures instead of hiding them.
+    """
+    copied = 0
+    failed = 0
+    try:
+        dst.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    try:
+        entries = list(src.iterdir())
+    except Exception:
+        return 0, 0
+    for e in entries:
+        t = dst / e.name
+        try:
+            if e.is_dir():
+                c, f = _merge_tree_counted(e, t)
+                copied += c
+                failed += f
+            elif e.is_file():
+                if t.exists() and t.stat().st_size == e.stat().st_size:
+                    copied += 1
+                    continue
+                shutil.copy2(e, t)
+                copied += 1
+        except Exception:
+            failed += 1
+    return copied, failed
+
+
 # ═══════════════════════════════════════════════════════════════════════
 # INSTALLER
 # ═══════════════════════════════════════════════════════════════════════
@@ -917,6 +1057,10 @@ class Installer:
         self.from_archive = False
         self._download_start: float = 0
         self._total_dl_bytes: int = 0
+        # Transfer-payload state (set by _adopt_transfer, consumed after venv build).
+        self._staged_site_packages: Optional[Path] = None
+        self._site_pkg_compatible: bool = True
+        self._transfer_meta: Dict[str, Any] = {}
 
     def log(self, msg: str = ""):
         print(msg)
@@ -949,20 +1093,18 @@ class Installer:
             dst.parent.mkdir(parents=True, exist_ok=True)
             if not dst.exists():
                 shutil.move(str(src), str(dst))
-                self.log(f"  ✓ Adopted existing {label}: {src} → {dst}")
+                self.log(f"  \u2713 Adopted existing {label}: {src} \u2192 {dst}")
                 return
-            # Merge caches/downloads; do not blindly overlay arbitrary dirs.
             if label in {"HF cache", "downloads"}:
                 self._merge_tree(src, dst)
-                self.log(f"  ✓ Merged existing {label}: {src} → {dst}")
+                self.log(f"  \u2713 Merged existing {label}: {src} \u2192 {dst}")
         except Exception as e:
             self.log(f"  ~ Could not adopt {label} from {src}: {e}")
 
     def adopt_existing_install_state(self):
-        """Bring previous root-folder installer output into ./Cressida.
+        """Adopt old generated state if an override install dir is used.
 
-        This is what prevents re-downloading/re-installing when a prior run put
-        venv/.hf-cache/downloads directly in the run folder.
+        No-op unless LVS_INSTALL_DIR points somewhere other than RUN_DIR.
         """
         if RUN_DIR.resolve() == SCRIPT_DIR.resolve():
             return
@@ -979,14 +1121,14 @@ class Installer:
                     if dst_venv.exists():
                         backup = SCRIPT_DIR / f"venv.incomplete-{time.strftime('%Y%m%d-%H%M%S')}"
                         shutil.move(str(dst_venv), str(backup))
-                        self.log(f"  ✓ Backed up incomplete install venv: {backup.name}")
+                        self.log(f"  \u2713 Backed up incomplete install venv: {backup.name}")
                     shutil.move(str(src_venv), str(dst_venv))
-                    self.log(f"  ✓ Adopted existing venv ({src_score}/{len(MANIFEST['python_packages'])} packages already present)")
+                    self.log(f"  \u2713 Adopted existing venv ({src_score}/{len(MANIFEST['python_packages'])} packages already present)")
                 except Exception as e:
                     self.log(f"  ~ Could not move existing venv: {e}")
                     self.log("  ~ Will continue with install-folder venv")
             elif src_score >= 0 and dst_score >= src_score:
-                self.log(f"  ✓ Existing install-folder venv is best ({dst_score}/{len(MANIFEST['python_packages'])} packages present)")
+                self.log(f"  \u2713 Existing install-folder venv is best ({dst_score}/{len(MANIFEST['python_packages'])} packages present)")
             elif src_score < 0:
                 self.log("  ~ Old root venv exists but is not compatible with this Python; ignoring it")
 
@@ -994,35 +1136,31 @@ class Installer:
         self._merge_or_move_dir(RUN_DIR / "downloads", SCRIPT_DIR / "downloads", "downloads")
 
     def report_excluded_generated_items(self) -> List[Path]:
-        """Report generated junk that will be excluded from transfer archives.
+        """Report generated junk that is excluded from transfer archives.
 
-        Important: this function intentionally deletes nothing. Broken/incomplete
-        venvs, partial downloads, and old archives are ignored by packaging but
-        left on disk for the user to inspect/remove manually.
+        Important: this function intentionally deletes nothing.
         """
         patterns = [
             "venv", "venv.*", "venv.incomplete-*", "venv.bak-*", "venv.old-*",
-            "downloads", "_transfer_unpack", "cressida-transfer-*.7z*",
-            "__pycache__",
+            "downloads", "_transfer_unpack", "lvs-viewer-transfer-*.7z*",
+            "cressida-transfer-*.7z*", "__pycache__",
         ]
         found: List[Path] = []
         for pat in patterns:
             found.extend(SCRIPT_DIR.glob(pat))
-        # Stable order, unique paths.
         unique = sorted({x.resolve(): x for x in found}.values(), key=lambda x: x.name.lower())
         return unique
 
 
     def prepare_install_folder(self):
-        """Make the install folder self-contained and adopt previous generated state."""
+        """Make the run folder self-contained and adopt previous generated state."""
         SCRIPT_DIR.mkdir(parents=True, exist_ok=True)
         self.adopt_existing_install_state()
         # Copy the installer itself and common app files if they are next to it.
-        # This keeps all generated state in ./Cressida while still allowing the
-        # script to be launched from Downloads/Desktop/etc.
+        # These are LOCAL copies so the viewer runs; they are NOT put in the archive.
         patterns = [
-            "cressida_installer.py", "cressida_installer.txt", "cressida.py",
-            "CRESSIDA_INSTALLER_ARCHITECTURE.md",
+            "LVS_viewer_install.py", "viewer_gui.py", "viewer_cli.py",
+            "viewer_*.py", "burst_labels.py", "hesitancy_parser.py", "hesitancy*.txt",
             "*.ui", "*.qss", "assets", "models", "resources"
         ]
         copied = 0
@@ -1042,32 +1180,31 @@ class Installer:
                         copied += 1
                 except Exception as e:
                     self.log(f"  ~ Could not copy {src.name}: {e}")
-        # Always write a stable installer launcher into the install folder.
-        installer_target = SCRIPT_DIR / "cressida_installer.py"
+        installer_target = SCRIPT_DIR / "LVS_viewer_install.py"
         if not installer_target.exists():
             try:
                 shutil.copy2(Path(__file__).resolve(), installer_target)
             except Exception:
                 pass
-        (SCRIPT_DIR / "Cressida-Install.bat").write_text(
+        (SCRIPT_DIR / "LVS_viewer_install.bat").write_text(
             "@echo off\r\n"
-            "title Cressida Installer\r\n"
+            "title LVS Viewer Installer\r\n"
             "cd /d \"%~dp0\"\r\n"
-            "python \"cressida_installer.py\" %*\r\n"
+            "python \"LVS_viewer_install.py\" %*\r\n"
             "echo.\r\n"
-            "echo Cressida installer finished. Press any key to close this window.\r\n"
+            "echo LVS Viewer installer finished. Press any key to close this window.\r\n"
             "pause >nul\r\n", encoding="utf-8")
         if copied:
-            self.log(f"  ✓ Copied {copied} app file(s)/folder(s) into install folder")
+            self.log(f"  \u2713 Copied {copied} app file(s)/folder(s) into install folder")
 
     # ── 1. Environment ──────────────────────────────────────────────
 
     def detect_env(self):
-        title = f"CRESSIDA VIEWER INSTALLER v{VERSION}"
+        title = f"LVS VIEWER INSTALLER v{VERSION}"
         width = max(46, len(title) + 6)
-        self.log("  ╔" + "═" * width + "╗")
-        self.log("  ║" + title.center(width) + "║")
-        self.log("  ╚" + "═" * width + "╝")
+        self.log("  \u2554" + "\u2550" * width + "\u2557")
+        self.log("  \u2551" + title.center(width) + "\u2551")
+        self.log("  \u255a" + "\u2550" * width + "\u255d")
         self.log("")
         self.log(f"  Platform: {platform.system()} {platform.release()} ({platform.machine()})")
         self.log(f"  Python:   {sys.version.split()[0]}  [{sys.executable}]")
@@ -1079,11 +1216,12 @@ class Installer:
             gb = st.free / (1024**3)
             self.log(f"  Disk:     {gb:.1f} GB free")
             if gb < 8:
-                self.log("  ⚠ ~8 GB free recommended for models")
+                self.log("  \u26a0 ~8 GB free recommended for models")
         except Exception:
             pass
 
         smi = shutil.which("nvidia-smi")
+        gpu_logged = False
         if smi:
             try:
                 r = _run([smi, "--query-gpu=name,memory.total",
@@ -1092,19 +1230,24 @@ class Installer:
                 if r.returncode == 0 and r.stdout.strip():
                     p = r.stdout.strip().splitlines()[0].split(",")
                     self.log(f"  GPU:      {p[0].strip()} ({p[1].strip() if len(p)>1 else '?'})")
+                    gpu_logged = True
             except Exception:
                 pass
-        else:
-            self.log("  GPU:      None detected (CPU fallback)")
+        if not gpu_logged:
+            names = _detect_nvidia_gpu_names()
+            if names:
+                self.log(f"  GPU:      {names[0]} (nvidia-smi unavailable; install/update NVIDIA driver for CUDA)")
+            else:
+                self.log("  GPU:      None detected (CPU fallback)")
         self.log("")
 
     # ── 2. System tools ─────────────────────────────────────────────
 
     def install_sys_deps(self):
-        self.log("  ── System tools ───────────────────────────")
+        self.log("  \u2500\u2500 System tools \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")
         self.log("")
         if self.from_archive:
-            self.log("  > Transfer archive present — skipping aria2c.")
+            self.log("  > Transfer payload present \u2014 skipping aria2c.")
             self._ensure_7z()
             self.log("")
             return
@@ -1112,24 +1255,24 @@ class Installer:
         _refresh_tool_paths()
 
         if shutil.which("aria2c"):
-            self.log("  ✓ aria2c found")
+            self.log("  \u2713 aria2c found")
         elif _find_winget():
-            self.log("  ⋯ winget install aria2c…")
+            self.log("  \u22ef winget install aria2c\u2026")
             _winget_install("aria2.aria2", "aria2c", timeout=900)
-            self.log("  ✓ aria2c installed" if shutil.which("aria2c") else "  ~ aria2c not installed (curl/urllib fallback OK)")
+            self.log("  \u2713 aria2c installed" if shutil.which("aria2c") else "  ~ aria2c not installed (curl/urllib fallback OK)")
         else:
             self.log("  ~ aria2c missing (curl/urllib fallback OK)")
 
         seven = _find_7z()
         if seven:
-            self.log(f"  ✓ 7-Zip found: {seven}")
+            self.log(f"  \u2713 7-Zip found: {seven}")
         elif _find_winget():
-            self.log("  ⋯ winget install 7-Zip…")
+            self.log("  \u22ef winget install 7-Zip\u2026")
             _winget_install("7zip.7zip", "7-Zip", timeout=900)
             seven = _find_7z()
-            self.log(f"  ✓ 7-Zip installed: {seven}" if seven else "  ~ 7-Zip not found after winget (only transfer archives disabled)")
+            self.log(f"  \u2713 7-Zip installed: {seven}" if seven else "  ~ 7-Zip not found after winget (transfer archives disabled)")
         else:
-            self.log("  ~ 7-Zip missing (only transfer archives disabled)")
+            self.log("  ~ 7-Zip missing (transfer archives disabled)")
         self.log("")
 
     def _ensure_7z(self) -> Optional[str]:
@@ -1137,7 +1280,7 @@ class Installer:
         if p:
             return p
         if _find_winget():
-            self.log("  ⋯ Installing 7-Zip via winget…")
+            self.log("  \u22ef Installing 7-Zip via winget\u2026")
             _winget_install("7zip.7zip", "7-Zip", timeout=900)
             p = _find_7z()
             if p:
@@ -1148,27 +1291,70 @@ class Installer:
     # ── 3. Venv ────────────────────────────────────────────────────
 
     def make_venv(self):
-        self.log("  ── Python environment ─────────────────────")
+        self.log("  \u2500\u2500 Python environment \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")
         self.log("")
         if not VENV_PY.exists():
-            self.log(f"  ⋯ Creating venv…")
-            rc, last = _run_streaming([sys.executable, "-m", "venv", str(VENV_DIR)], "Creating venv", timeout=300)
+            self.log("  \u22ef Creating venv\u2026")
+            # --copies is explicit so the venv uses real python.exe copies (default on
+            # Windows) rather than symlinks; this keeps the environment robust and
+            # predictable for the site-packages merge that follows.
+            rc, last = _run_streaming([sys.executable, "-m", "venv", "--copies", str(VENV_DIR)],
+                                      "Creating venv", timeout=300)
             if rc != 0:
-                raise RuntimeError(f"venv creation failed: {last}")
-            self.log("  ✓ venv created")
+                # Retry once after wiping a half-built venv.
+                self.log(f"  ~ venv creation failed (exit {rc}); clearing and retrying\u2026")
+                _safe_rmtree(VENV_DIR)
+                rc, last = _run_streaming([sys.executable, "-m", "venv", "--copies", str(VENV_DIR)],
+                                          "Creating venv (retry)", timeout=300)
+                if rc != 0:
+                    raise RuntimeError(f"venv creation failed: {last}")
+            self.log("  \u2713 venv created")
         else:
-            self.log("  ✓ venv exists")
-        self.log("  ⋯ Upgrading pip…")
+            self.log("  \u2713 venv exists")
+        self.log("  \u22ef Upgrading pip\u2026")
+        # Pin setuptools<82: torch 2.12+cu126 declares setuptools<82 as a
+        # build/runtime requirement, so letting pip pull setuptools 82.x here
+        # creates a spurious dependency-conflict warning later. This matches the
+        # cap used in install_torch_family_resumable().
         rc, last = _run_passthrough([str(VENV_PY), "-m", "pip", "install", "--upgrade",
-              "pip", "setuptools", "wheel", "--progress-bar", "on"], "Upgrading pip", timeout=600)
+              "pip", "setuptools<82", "wheel", "--progress-bar", "on"], "Upgrading pip", timeout=600)
         if rc != 0:
             self.errors.append(f"pip upgrade: {last}")
             self.log(f"  ~ pip upgrade returned exit {rc}")
         self.log("")
 
-    # ── 4. Packages ────────────────────────────────────────────────
+    def install_transferred_site_packages(self):
+        """Merge site-packages staged by _adopt_transfer into the freshly built venv.
 
-    TORCH_PKGS = {"torch", "torchvision"}
+        This is what lets PC #2 inherit torch / PyQt6 / diffusers / ... from the
+        transfer payload without downloading them. It is a no-op when there is no
+        staged payload (normal online install) or when the payload was built for a
+        different Python/platform (detected via _transfer_meta.json).
+        """
+        staged = self._staged_site_packages
+        if not staged or not staged.is_dir():
+            return
+
+        dst = SITE_PKG_DIR
+        try:
+            dst.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+
+        self.log("  \u2500\u2500 Reusing transferred Python packages \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")
+        self.log("  Merging torch / PyQt6 / diffusers / ... into the new venv (no download).")
+        copied, failed = _merge_tree_counted(staged, dst)
+        self.log(f"  \u2713 Merged {copied} site-packages entries into venv")
+        if failed:
+            self.log(f"  ~ {failed} file(s) could not be copied; affected packages will reinstall.")
+        # Drop the staging area now that its contents are inside the venv.
+        tmp = SCRIPT_DIR / "_transfer_unpack"
+        if tmp.exists():
+            _safe_rmtree(tmp)
+        self._staged_site_packages = None
+        self.log("")
+
+    # ── 4. Packages ────────────────────────────────────────────────
 
     def _package_import_ok(self, name: str, info: Dict[str, Any]) -> Tuple[bool, str]:
         imp = info.get("import", name)
@@ -1189,18 +1375,17 @@ class Installer:
                      capture_output=True, text=True, timeout=30, check=False)
             cuda_ok = bool(r.stdout.strip()) if r.returncode == 0 else False
 
-        if not force and torch_ok and tv_ok and (cuda_ok or not shutil.which("nvidia-smi")):
-            self.log(f"  ✓ torch {torch_ver} — PyTorch CUDA")
-            self.log(f"  ✓ torchvision {tv_ver} — TorchVision CUDA")
+        if not force and torch_ok and tv_ok and (cuda_ok or not _has_nvidia_gpu()):
+            self.log(f"  \u2713 torch {torch_ver} \u2014 PyTorch CUDA")
+            self.log(f"  \u2713 torchvision {tv_ver} \u2014 TorchVision CUDA")
             return True
 
-        self.log("  ── PyTorch CUDA wheels ───────────────────")
+        self.log("  \u2500\u2500 PyTorch CUDA wheels \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")
         self.log("  Using resumable wheel downloads (aria2/curl/urllib), not pip download.")
         self.log("  If interrupted, re-run and it resumes from downloads\\wheels.")
         wheels_dir = DL_DIR / "wheels"
         wheels_dir.mkdir(parents=True, exist_ok=True)
 
-        # Install small deps first; this avoids pip re-solving the giant wheel path.
         _run_passthrough([str(VENV_PY), "-m", "pip", "install", "--upgrade",
                           "filelock", "typing-extensions", "sympy", "networkx", "jinja2",
                           "fsspec", "setuptools<82", "--progress-bar", "on"],
@@ -1210,26 +1395,26 @@ class Installer:
         primary = torch_info.get("index")
         if primary:
             indexes.append(("primary", primary))
-        for tag, url in self.CUDA_INDEXES:
+        for tag, url in CUDA_INDEXES:
             if url not in [u for _, u in indexes]:
                 indexes.append((tag, url))
 
         for tag, url in indexes:
-            self.log(f"  ⋯ Resolving wheels from {tag}: {url}")
+            self.log(f"  \u22ef Resolving wheels from {tag}: {url}")
             torch_whl = _resumable_download_wheel("torch", url, wheels_dir)
             tv_whl = _resumable_download_wheel("torchvision", url, wheels_dir)
             if not torch_whl or not tv_whl:
-                self.log(f"  ~ Could not get both wheels from {tag}; trying next index…")
+                self.log(f"  ~ Could not get both wheels from {tag}; trying next index\u2026")
                 continue
 
-            self.log("  ⋯ Installing local torch wheel…")
+            self.log("  \u22ef Installing local torch wheel\u2026")
             rc, last = _run_passthrough([str(VENV_PY), "-m", "pip", "install", "--no-deps",
                                          str(torch_whl)], "Installing local torch wheel", timeout=2400)
             if rc != 0:
                 self.log(f"  ~ torch local install failed: {last[:120]}")
                 continue
 
-            self.log("  ⋯ Installing local torchvision wheel…")
+            self.log("  \u22ef Installing local torchvision wheel\u2026")
             rc, last = _run_passthrough([str(VENV_PY), "-m", "pip", "install", "--no-deps",
                                          str(tv_whl)], "Installing local torchvision wheel", timeout=900)
             if rc != 0:
@@ -1241,9 +1426,9 @@ class Installer:
                          capture_output=True, text=True, timeout=60, check=False)
             if check.returncode == 0:
                 lines = check.stdout.strip().splitlines()
-                self.log(f"  ✓ torch {lines[0] if lines else '?'}")
-                self.log(f"  ✓ torchvision {lines[1] if len(lines)>1 else '?'}")
-                self.log(f"  ✓ backend {lines[2] if len(lines)>2 else '?'}")
+                self.log(f"  \u2713 torch {lines[0] if lines else '?'}")
+                self.log(f"  \u2713 torchvision {lines[1] if len(lines)>1 else '?'}")
+                self.log(f"  \u2713 backend {lines[2] if len(lines)>2 else '?'}")
                 return True
             self.log(f"  ~ local wheels installed but import check failed: {check.stderr[-200:]}")
 
@@ -1252,7 +1437,7 @@ class Installer:
 
     def _install_one_package(self, name: str, info: Dict[str, Any], idx: int, total_pkgs: int, no_deps: bool = False) -> bool:
         """Install one non-torch package. Never use this for torch/torchvision."""
-        if name in self.TORCH_PKGS:
+        if name in TORCH_PKGS:
             raise RuntimeError("internal error: torch packages must use resumable wheel installer")
         imp = info.get("import", name)
         r = _run([str(VENV_PY), "-c",
@@ -1260,10 +1445,10 @@ class Installer:
                  capture_output=True, text=True, timeout=30, check=False)
         if r.returncode == 0:
             ver = r.stdout.strip()
-            self.log(f"  ✓ {name} {ver} — {info['desc']}")
+            self.log(f"  \u2713 {name} {ver} \u2014 {info['desc']}")
             return True
 
-        self.log(f"  ✗ {name} MISSING — {info['desc']}")
+        self.log(f"  \u2717 {name} MISSING \u2014 {info['desc']}")
         pip = [str(VENV_PY), "-m", "pip", "install", "--progress-bar", "on"]
         if no_deps:
             pip.append("--no-deps")
@@ -1271,38 +1456,30 @@ class Installer:
             pip += ["--index-url", info["index"],
                     "--extra-index-url", "https://pypi.org/simple"]
         pip.append(info["pip"])
-        self.log(f"  ⋯ Installing {name}{' (no deps)' if no_deps else ''}…")
+        self.log(f"  \u22ef Installing {name}{' (no deps)' if no_deps else ''}\u2026")
         try:
             rc, last = _run_passthrough(pip, f"Installing {name}", timeout=3600)
             if rc == 0:
                 _show_step(idx, total_pkgs, f"installed {name}", prefix="  ")
                 print()
-                self.log(f"  ↑ {name} installed")
+                self.log(f"  \u2191 {name} installed")
                 return True
-            self.log(f"  ✗ {name} FAILED (exit {rc}) {last[:100]}")
+            self.log(f"  \u2717 {name} FAILED (exit {rc}) {last[:100]}")
             self.errors.append(f"pip {name}: exit {rc}")
             return False
         except Exception as e:
-            self.log(f"  ✗ {name} FAILED: {e}")
+            self.log(f"  \u2717 {name} FAILED: {e}")
             self.errors.append(f"pip {name}: {e}")
             return False
 
     def install_packages(self):
-        self.log("  ── Software components ────────────────────")
+        self.log("  \u2500\u2500 Software components \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")
         self.log("")
 
         total_pkgs = len(MANIFEST["python_packages"])
         infos = MANIFEST["python_packages"]
 
-        # CRITICAL ORDER:
-        # 1) Install small/safe packages first.
-        # 2) Install torch+torchvision with resumable aria2/curl/urllib wheels.
-        # 3) Only after torch exists, install packages like accelerate that declare
-        #    torch as a dependency. This prevents pip from ever downloading the
-        #    2.6 GB torch wheel itself.
         pre_torch = ["PyQt6", "Pillow", "safetensors", "huggingface_hub", "transformers"]
-        # peft declares torch as dependency → must be installed post-torch,
-        # same rule as accelerate, so pip never fetches the 2.6 GB wheel itself.
         post_torch = ["diffusers", "accelerate", "peft"]
         step_index = 0
 
@@ -1314,14 +1491,13 @@ class Installer:
             print()
             self._install_one_package(name, infos[name], step_index, total_pkgs)
 
-        # Show skipped manifest slots cleanly, then do both wheels together.
         for name in ("torch", "torchvision"):
             step_index += 1
             _show_step(step_index - 1, total_pkgs, f"checking {name}", prefix="  ")
             print()
         torch_ok = self.install_torch_family_resumable(force=False)
         if not torch_ok:
-            self.log("  ✗ PyTorch failed; refusing to let pip fetch torch as a dependency.")
+            self.log("  \u2717 PyTorch failed; refusing to let pip fetch torch as a dependency.")
             self.log("  Re-run the installer to resume downloads\\wheels, or run with --models later after packages complete.")
             self.log("")
             return
@@ -1334,8 +1510,7 @@ class Installer:
             print()
             self._install_one_package(name, infos[name], step_index, total_pkgs)
 
-        # If manifest changes later, handle extras after torch is safely present.
-        handled = set(pre_torch) | set(post_torch) | self.TORCH_PKGS
+        handled = set(pre_torch) | set(post_torch) | set(TORCH_PKGS)
         for name, info in infos.items():
             if name in handled:
                 continue
@@ -1346,21 +1521,12 @@ class Installer:
 
         self.log("")
 
-
-    # CUDA indexes to try — newest first (cu126/cu128 have Python 3.14 wheels)
-    CUDA_INDEXES = [
-        ("cu126", "https://download.pytorch.org/whl/cu126"),
-        ("cu128", "https://download.pytorch.org/whl/cu128"),
-        ("cu124", "https://download.pytorch.org/whl/cu124"),
-        ("cu121", "https://download.pytorch.org/whl/cu121"),
-    ]
-
     def fix_torch_cuda(self):
         """If CUDA GPU present but torch is CPU-only, force reinstall with resumable wheels."""
-        if not shutil.which("nvidia-smi"):
+        if not _has_nvidia_gpu():
             return
 
-        self.log("  ── CUDA check ─────────────────────────────")
+        self.log("  \u2500\u2500 CUDA check \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")
         self.log("")
 
         r = _run([str(VENV_PY), "-c",
@@ -1373,16 +1539,15 @@ class Installer:
             return
         cv = r.stdout.strip()
         if cv and cv not in ("None", ""):
-            self.log(f"  ✓ torch has CUDA {cv} — OK")
+            self.log(f"  \u2713 torch has CUDA {cv} \u2014 OK")
             self.log("")
             return
 
-        self.log("  ⚠ torch is CPU-only but CUDA GPU detected — reinstalling with resumable CUDA wheels.")
+        self.log("  \u26a0 torch is CPU-only but CUDA GPU detected \u2014 reinstalling with resumable CUDA wheels.")
         _run([str(VENV_PY), "-m", "pip", "uninstall", "-y", "torch", "torchvision"],
              capture_output=True, text=True, timeout=180, check=False)
         self.install_torch_family_resumable(force=True)
         self.log("")
-
 
     # ── 5. HF cache check ──────────────────────────────────────────
 
@@ -1411,7 +1576,7 @@ class Installer:
     # ── 6. Model downloads ─────────────────────────────────────────
 
     def download_models(self):
-        self.log("  ── AI models (viewer generation only) ─────")
+        self.log("  \u2500\u2500 AI models (viewer generation only) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")
         self.log("")
 
         dl_method = "aria2c" if shutil.which("aria2c") else \
@@ -1419,8 +1584,7 @@ class Installer:
         self.log(f"  Download method: {dl_method}")
         self.log("")
 
-        # Collect all missing files — show per-model summary
-        plan: List[Tuple[str, str, str, str]] = []  # (model_name, mid, fname, url)
+        plan: List[Tuple[str, str, str, str]] = []
         for mname, minfo in MANIFEST["hf_models"].items():
             mid = minfo["model_id"]
             cached = self._cached(mid, minfo["files"])
@@ -1434,11 +1598,11 @@ class Installer:
                 for fname in missing:
                     plan.append((mname, mid, fname, hf_url(mid, fname)))
             else:
-                self.log(f"  ✓ [{mname}] {minfo['desc']} — all cached")
+                self.log(f"  \u2713 [{mname}] {minfo['desc']} \u2014 all cached")
 
         if not plan:
             self.log("")
-            self.log("  ✓ All models present — nothing to download.")
+            self.log("  \u2713 All models present \u2014 nothing to download.")
             self.log("")
             return
 
@@ -1473,18 +1637,18 @@ class Installer:
                 speed = self._total_dl_bytes / max(elapsed, 0.01)
                 _show_step(i, len(plan), f"models: done {mname}", prefix="  ")
                 print()
-                self.log(f"    ✓ {human(sz)} via {method}  "
+                self.log(f"    \u2713 {human(sz)} via {method}  "
                          f"({human(speed)}/s overall, "
                          f"{human(self._total_dl_bytes)} done)")
             elif ok and method == "cached":
                 self._total_dl_bytes += sz
                 _show_step(i, len(plan), f"models: cached {mname}", prefix="  ")
                 print()
-                self.log(f"    ✓ {human(sz)} (cached)")
+                self.log(f"    \u2713 {human(sz)} (cached)")
             else:
                 failed += 1
                 self.errors.append(f"hf {mname}/{fname}")
-                self.log(f"    ✗ FAILED")
+                self.log(f"    \u2717 FAILED")
 
         elapsed = time.time() - self._download_start
         if self._total_dl_bytes > 0:
@@ -1493,43 +1657,90 @@ class Installer:
             self.log(f"  Downloaded {human(self._total_dl_bytes)} in "
                      f"{elapsed:.0f}s ({human(speed)}/s avg)")
         if failed:
-            self.log(f"  ✗ {failed} file(s) failed — re-run to retry")
+            self.log(f"  \u2717 {failed} file(s) failed \u2014 re-run to retry")
         self.log("")
 
     # ── 7. Launchers ───────────────────────────────────────────────
 
     def write_launchers(self):
-        # Viewer (no console)
-        (SCRIPT_DIR / "Cressida.bat").write_text(
+        # Viewer (no console). Launches viewer_gui.py (the GUI entry point).
+        (SCRIPT_DIR / "LVS_Viewer.bat").write_text(
             "@echo off\r\n"
             f"cd /d \"{SCRIPT_DIR}\"\r\n"
             f"set HF_HOME={SCRIPT_DIR}\\.hf-cache\r\n"
             f"set HF_HUB_CACHE={SCRIPT_DIR}\\.hf-cache\\hub\r\n"
             f"set TRANSFORMERS_CACHE={SCRIPT_DIR}\\.hf-cache\\transformers\r\n"
-            f"if exist \"venv\\Scripts\\pythonw.exe\" (\r\n"
-            f"    start \"\" \"venv\\Scripts\\pythonw.exe\" \"cressida.py\" %*\r\n"
-            f") else (\r\n"
-            f"    \"venv\\Scripts\\python.exe\" \"cressida.py\" %*\r\n"
-            f")\r\n", encoding="utf-8")
+            "if exist \"venv\\Scripts\\pythonw.exe\" (\r\n"
+            "    start \"\" \"venv\\Scripts\\pythonw.exe\" \"viewer_gui.py\" %*\r\n"
+            ") else (\r\n"
+            "    \"venv\\Scripts\\python.exe\" \"viewer_gui.py\" %*\r\n"
+            ")\r\n", encoding="utf-8")
 
-        self.log(f"  ✓ Launcher: Cressida.bat")
+        self.log(f"  \u2713 Launcher: LVS_Viewer.bat")
 
     def _write_receipt(self):
         lines = [
-            f"# Cressida Viewer v{VERSION} — Receipt",
+            f"# LVS Viewer v{VERSION} \u2014 Receipt",
             f"- **Date:** {time.strftime('%Y-%m-%d %H:%M:%S')}",
             f"- **Platform:** {platform.system()} {platform.release()}",
             f"- **Dir:** {SCRIPT_DIR}",
             f"- **Errors:** {len(self.errors)}",
         ]
         if self.errors:
-            lines += ["", "## Errors"] + [f"- ✗ {e}" for e in self.errors]
+            lines += ["", "## Errors"] + [f"- \u2717 {e}" for e in self.errors]
         (SCRIPT_DIR / "receipt.md").write_text("\n".join(lines), encoding="utf-8")
-        self.log(f"  ✓ receipt.md")
+        self.log(f"  \u2713 receipt.md")
 
     # ── 8. Transfer archive ────────────────────────────────────────
 
+    def _write_transfer_meta(self):
+        meta = {
+            "created_by": "LVS Viewer Installer",
+            "version": VERSION,
+            "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+            "platform": platform.system(),
+            "machine": platform.machine(),
+            "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        try:
+            (SCRIPT_DIR / "_transfer_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        except Exception as e:
+            self.log(f"  ~ Could not write transfer meta: {e}")
+
+    def _read_transfer_meta(self, meta_path: Path):
+        self._transfer_meta = {}
+        self._site_pkg_compatible = True
+        if not meta_path.exists():
+            return
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            self._transfer_meta = meta
+            src_py = str(meta.get("python", ""))
+            src_plat = str(meta.get("platform", ""))
+            cur_py = f"{sys.version_info.major}.{sys.version_info.minor}"
+            src_minor = ".".join(src_py.split(".")[:2])
+            self.log(f"  + Archive created: {meta.get('created','?')}  ({src_plat} Python {src_py})")
+            if src_minor and src_minor != cur_py:
+                self.log(f"  \u26a0 Archive was built with Python {src_minor}; this PC runs Python {cur_py}.")
+                self.log(f"    Transferred binary wheels may NOT load \u2014 will install packages fresh.")
+                self._site_pkg_compatible = False
+            if src_plat and src_plat != platform.system():
+                self.log(f"  \u26a0 Archive was built for {src_plat}; this PC is {platform.system()}. Cannot reuse venv packages.")
+                self._site_pkg_compatible = False
+        except Exception as e:
+            self.log(f"  ~ Could not read transfer meta: {e}")
+
     def offer_package(self):
+        """Create a PURE PAYLOAD .7z: HF cache + venv site-packages + meta only.
+
+        Reliability measures vs. the old corrupt-archive bug:
+          * No -ssw: files open for writing are NOT silently captured (that was
+            the root cause of 'Data Error : <file>.txt').
+          * -ms=off: non-solid archive, so one bad block costs one file, not all.
+          * No app source / logs / .txt mirror inside (nothing editable to corrupt).
+          * Mandatory `7z t` integrity test after creation; on failure retry once
+            with -mx=1 and test again. A corrupt archive is never trusted.
+        """
         if self.errors:
             self.log("  Skipping transfer archive (install incomplete).")
             return
@@ -1537,12 +1748,27 @@ class Installer:
         if not sz:
             self.log("  ~ No 7-Zip; skipping transfer archive.")
             return
+
+        site_src = SITE_PKG_DIR
+        hf_ok = HF_CACHE.is_dir() and any(HF_CACHE.glob("**/*"))
+        if not site_src.is_dir() and not hf_ok:
+            self.log("  \u2717 Nothing to archive (no venv site-packages and no HF cache).")
+            return
+
+        try:
+            space = shutil.disk_usage(str(SCRIPT_DIR)).free / (1024**3)
+            if space < 12:
+                self.log(f"  \u26a0 Only {space:.1f} GB free; building the archive may run out of space.")
+        except Exception:
+            pass
+
         self.log("")
-        self.log("  ┌──────────────────────────────────────┐")
-        self.log("  │     TRANSFER TO ANOTHER PC            │")
-        self.log("  └──────────────────────────────────────┘")
-        self.log("  Create portable .7z with all models.")
-        self.log("  PC #2: extract → run Cressida-Install.bat → done.")
+        self.log("  \u250c\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2510")
+        self.log("  \u2502     TRANSFER TO ANOTHER PC (PAYLOAD)     \u2502")
+        self.log("  \u2514\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2518")
+        self.log("  Payload only: AI models + venv packages. No app source / logs.")
+        self.log("  PC #2: copy LVS_viewer_install.py + .bat + LVS_Viewer.bat + viewer_*.py")
+        self.log("        next to the .7z parts, then run LVS_viewer_install.bat.")
         self.log("")
         try:
             ans = input("  Create transfer archive? [y/N]: ").strip().lower()
@@ -1552,121 +1778,258 @@ class Installer:
             self.log("  Skipped. Run --package later.")
             self.log("")
             return
+
         ts = time.strftime("%Y%m%d-%H%M%S")
-        out = SCRIPT_DIR / f"cressida-transfer-{VERSION}-{ts}.7z"
-        self.log(f"  ⋯ Creating {out.name}…")
-        include_names = [
-            ".hf-cache",
-            "cressida_installer.py",
-            "Cressida-Install.bat",
-            "Cressida.bat",
-            "cressida.py",
-            # App modules — required so a pack → extract → repack cycle on
-            # PC #2 stays lossless (circular 7z behavior).
-            "cressida_*.py",
-            "burst_labels.py",
-            "hesitancy_parser.py",
-            "hesitancy*.txt",
-            "assets",
-            "resources",
-            "models",
-            "*.ui",
-            "*.qss",
-            "*.md",
-        ]
+        out = SCRIPT_DIR / f"lvs-viewer-transfer-{ts}.7z"
+        self._write_transfer_meta()
+
+        # Pure payload include list (NO app source / logs / .txt / installer).
+        include_names = [".hf-cache", "_transfer_meta.json"]
         include_paths: List[str] = []
         seen: set = set()
         for name in include_names:
-            matches = list(SCRIPT_DIR.glob(name)) if any(ch in name for ch in "*?") else [SCRIPT_DIR / name]
-            for m in matches:
-                rel = str(m.relative_to(SCRIPT_DIR)) if m.exists() else None
-                if rel and rel not in seen and m.name.lower() not in {"receipt.md"}:
-                    seen.add(rel)
-                    include_paths.append(rel)
+            m = SCRIPT_DIR / name
+            if m.exists() and name not in seen:
+                seen.add(name)
+                include_paths.append(name)
+        site_rel = str(SITE_PKG_REL)
+        if site_src.is_dir():
+            if site_rel not in seen:
+                seen.add(site_rel)
+                include_paths.append(site_rel)
+        if not include_paths:
+            self.log("  \u2717 Nothing clean to archive.")
+            return
+
         excluded = self.report_excluded_generated_items()
         if excluded:
-            self.log("  Archive will ignore generated/non-transfer folders:")
+            self.log("  Not shipped (whole-venv shell, downloads, old archives):")
             for e in excluded[:12]:
                 self.log(f"    - {e.name}")
             if len(excluded) > 12:
                 self.log(f"    - ...and {len(excluded)-12} more")
-        if not include_paths:
-            self.log("  ✗ Nothing clean to archive.")
+
+        exclude_args = [
+            "-xr!__pycache__", "-xr!*.pyc", "-xr!*.pyo",
+            "-xr!*.log",
+            "-xr!xet",                       # drop hf-xet chunk cache (models live in hub/)
+            "-xr!downloads", "-xr!_transfer_unpack",
+            "-xr!receipt.md",
+        ]
+        base_opts = ["-t7z", "-ms=off", "-mmt=on", "-bb0", "-bsp0", "-v4000m"]
+
+        def make_cmd(mx: int) -> List[str]:
+            return [sz, "a", f"-mx={mx}"] + base_opts + [str(out)] + include_paths + exclude_args
+
+        self.log(f"  \u22ef Creating {out.name} (models + venv packages) \u2026")
+        rc, last = _run_quiet_spinner(make_cmd(5), "Creating transfer archive", timeout=14400, cwd=SCRIPT_DIR, size_glob=out.name + "*")
+        if rc != 0:
+            self.log(f"  \u2717 Archive creation failed (7z exit {rc}) {last[:120]}")
             return
-        cmd = [sz, "a", "-t7z", "-mx=5", "-mmt=on", "-ssw", "-bb0", "-bsp0",
-               "-v4000m", str(out)] + include_paths
-        try:
-            rc, last = _run_quiet_spinner(cmd, "Creating transfer archive", timeout=7200, cwd=SCRIPT_DIR)
-            if rc == 0:
-                parts = sorted(SCRIPT_DIR.glob(str(out.name) + ".*"))
-                if parts:
-                    total = sum(p.stat().st_size for p in parts)
-                    self.log(f"  Done. {len(parts)} file(s), {human(total)}:")
-                    for p in parts:
-                        self.log(f"      {p.name}  ({human(p.stat().st_size)})")
-                elif out.exists():
-                    self.log(f"  Done. {out.name} ({human(out.stat().st_size)})")
-                self.log("")
-                self.log("  PC #2: extract → double-click Cressida-Install.bat")
-            else:
-                self.log(f"  ✗ Archive failed (7z exit {rc}) {last[:100]}")
-        except Exception as e:
-            self.log(f"  ✗ Archive failed: {e}")
+
+        parts = self._collect_archive_parts(out)
+        if not parts:
+            self.log("  \u2717 Archive file not found after creation.")
+            return
+
+        # Mandatory integrity test. This is the key guard against the recurring
+        # 'corrupted files out of nowhere' CRC errors.
+        ok = self._test_archive(sz, parts[0], "Verifying archive (7z t)")
+        if not ok:
+            self.log("  \u2717 Integrity test FAILED \u2014 archive is corrupt and must not be used.")
+            self.log("  Retrying once with reduced compression (-mx=1) \u2026")
+            for p in parts:
+                try:
+                    p.unlink()
+                except Exception:
+                    pass
+            rc2, last2 = _run_quiet_spinner(make_cmd(1), "Re-creating archive (fast)", timeout=14400, cwd=SCRIPT_DIR, size_glob=out.name + "*")
+            if rc2 != 0:
+                self.log(f"  \u2717 Re-creation failed (exit {rc2}) {last2[:120]}")
+                return
+            parts = self._collect_archive_parts(out)
+            if not parts:
+                self.log("  \u2717 Archive file not found after re-creation.")
+                return
+            ok = self._test_archive(sz, parts[0], "Verifying archive (7z t, 2)")
+            if not ok:
+                self.log("  \u2717 Archive still corrupt after retry. Abandoning \u2014 do NOT transfer it.")
+                return
+
+        total = sum(p.stat().st_size for p in parts)
+        self.log(f"  \u2713 Verified OK. {len(parts)} part(s), {human(total)}:")
+        for p in parts:
+            self.log(f"      {p.name}  ({human(p.stat().st_size)})")
+        self.log("")
+        self.log("  PC #2: put the parts next to LVS_viewer_install.bat + the app files,")
+        self.log("         run LVS_viewer_install.bat \u2192 venv + packages + models auto-merge.")
         self.log("")
 
-    def _adopt_transfer(self) -> bool:
-        cands = list(SCRIPT_DIR.glob("cressida-transfer-*.7z"))
-        cands += list(SCRIPT_DIR.glob("cressida-transfer-*.7z.001"))
-        if not cands:
+    def _collect_archive_parts(self, out: Path) -> List[Path]:
+        parts = sorted(SCRIPT_DIR.glob(out.name + ".*"))
+        if not parts and out.exists():
+            parts = [out]
+        return parts
+
+    def _test_archive(self, sz: str, first_part: Path, label: str) -> bool:
+        rc, _ = _run_quiet_spinner([sz, "t", str(first_part)], label, timeout=14400, cwd=SCRIPT_DIR)
+        return rc == 0
+
+    def _archive_search_dirs(self) -> List[Path]:
+        dirs: List[Path] = []
+        for d in (SCRIPT_DIR, RUN_DIR, REAL_SCRIPT_DIR):
+            try:
+                rd = d.resolve()
+            except Exception:
+                rd = d
+            if rd not in dirs:
+                dirs.append(rd)
+        return dirs
+
+    def _split_archive_parts(self, first_part: Path) -> List[Path]:
+        if not re.search(r"\.7z\.001$", first_part.name, flags=re.I):
+            return []
+        base = first_part.name[:-4]
+        parts = []
+        for p in first_part.parent.glob(base + ".???"):
+            suffix = p.name[-3:]
+            if suffix.isdigit():
+                parts.append(p)
+        parts.sort(key=lambda p: int(p.name[-3:]))
+        return parts
+
+    def _validate_split_archive(self, first_part: Path) -> bool:
+        parts = self._split_archive_parts(first_part)
+        if not parts:
+            self.log(f"  ~ Only first split volume visible: {first_part.name}")
+            return first_part.exists() and first_part.stat().st_size > 0
+        nums = [int(p.name[-3:]) for p in parts]
+        expected = list(range(1, nums[-1] + 1))
+        if nums != expected:
+            missing = sorted(set(expected) - set(nums))
+            self.log(f"  \u2717 Split archive is missing volume(s): {', '.join(f'{n:03d}' for n in missing)}")
+            self.log("    Put all .7z.001, .7z.002, ... parts in the same folder and re-run.")
             return False
-        cands.sort(key=lambda p: p.name, reverse=True)
-        archive = cands[0]
+        empty = [p.name for p in parts if p.stat().st_size == 0]
+        if empty:
+            self.log(f"  \u2717 Split archive has empty volume(s): {', '.join(empty)}")
+            return False
+        self.log(f"  + Split archive volumes detected: {len(parts)} part(s) ({parts[0].name} \u2192 {parts[-1].name})")
+        return True
+
+    def _find_transfer_archive(self) -> Optional[Path]:
+        """Find the newest transfer archive (new lvs-viewer-transfer-* or legacy
+        cressida-transfer-*), preferring first split volumes."""
+        candidates: List[Path] = []
+        for d in self._archive_search_dirs():
+            for pat in ("lvs-viewer-transfer-*.7z", "lvs-viewer-transfer-*.7z.001",
+                        "cressida-transfer-*.7z", "cressida-transfer-*.7z.001"):
+                candidates.extend(d.glob(pat))
+
+        uniq = {p.resolve(): p for p in candidates if p.exists() and p.is_file()}
+        if not uniq:
+            return None
+
+        def sort_key(p: Path):
+            m = re.search(r"(20\d{6}-\d{6})", p.name)
+            ts = m.group(1) if m else ""
+            split_bonus = 1 if re.search(r"\.7z\.001$", p.name, flags=re.I) else 0
+            try:
+                mt = p.stat().st_mtime
+            except Exception:
+                mt = 0
+            return (ts, mt, split_bonus, p.name)
+
+        ordered = sorted(uniq.values(), key=sort_key, reverse=True)
+        return ordered[0]
+
+    def _adopt_transfer(self) -> bool:
+        """Extract the transfer payload (HF cache + venv site-packages) and stage it.
+
+        Site-packages are staged (not merged yet) because the venv must be created
+        first. run_full() calls install_transferred_site_packages() after make_venv().
+        """
+        archive = self._find_transfer_archive()
+        if not archive:
+            return False
         self.log(f"  + Transfer archive: {archive.name}")
+        if archive.parent.resolve() != SCRIPT_DIR.resolve():
+            self.log(f"    found in: {archive.parent}")
+        if re.search(r"\.7z\.001$", archive.name, flags=re.I):
+            if not self._validate_split_archive(archive):
+                return False
         sz = self._ensure_7z()
         if not sz:
-            self.log("  ✗ No 7-Zip for extraction.")
+            self.log("  \u2717 No 7-Zip for extraction.")
             return False
+
         tmp = SCRIPT_DIR / "_transfer_unpack"
         if tmp.exists():
             _safe_rmtree(tmp)
         tmp.mkdir(parents=True)
-        self.log("  ⋯ Extracting…")
-        rc, last = _run_quiet_spinner([sz, "x", str(archive), "-y", "-bb0", "-bsp0", f"-o{tmp}"],
-                                      "Extracting transfer archive", timeout=7200)
-        if rc != 0:
-            self.log(f"  ✗ Extraction failed (exit {rc}) {last[:100]}")
-            return False
+
+        self.log("  \u22ef Extracting transfer payload (models + venv packages) \u2026")
+        site_filter = str(SITE_PKG_REL).replace("\\", "/") + "/*"
+        include_args = [
+            ".hf-cache/*",
+            site_filter,
+            "_transfer_meta.json",
+        ]
+        exclude_args = [
+            "-xr!__pycache__", "-xr!*.pyc", "-xr!*.pyo",
+            "-xr!xet",
+            "-xr!downloads", "-xr!_transfer_unpack",
+        ]
+        cmd = [sz, "x", str(archive), "-y", "-bb0", "-bsp0", "-bso0", "-bse1",
+               f"-o{tmp}"] + include_args + exclude_args
+        rc, last = _run_quiet_spinner(cmd, "Extracting transfer archive", timeout=14400)
+        data_error = (rc != 0)
+
         src_hf = tmp / ".hf-cache"
+        staged_site = tmp / SITE_PKG_REL
+        if data_error and not src_hf.is_dir() and not staged_site.is_dir():
+            self.log(f"  \u2717 Extraction failed (exit {rc}) and no payload extracted: {last[:120]}")
+            self.log("    Archive may be corrupt. Re-create it on the source PC (it is tested on creation now).")
+            _safe_rmtree(tmp)
+            return False
+        if data_error:
+            self.log(f"  ~ 7-Zip reported errors (exit {rc}); using whatever extracted cleanly.")
+            self.log(f"    Missing items will be downloaded / reinstalled. hint: {last[:140]}")
+
+        self._read_transfer_meta(tmp / "_transfer_meta.json")
+
         if src_hf.is_dir():
             self._merge_tree(src_hf, HF_CACHE)
-            self.log("  ✓ HF cache merged")
-        # Circular un7z: restore app files (py modules, bats, assets) too, so
-        # extract → install → re-package round-trips losslessly. Existing
-        # files of identical size are skipped by _merge_tree (never clobbers).
-        for entry in tmp.iterdir():
-            if entry.name == ".hf-cache":
-                continue
-            dst = SCRIPT_DIR / entry.name
-            if entry.is_dir():
-                self._merge_tree(entry, dst)
-            elif entry.is_file() and not dst.exists():
-                try:
-                    shutil.copy2(entry, dst)
-                except Exception:
-                    pass
-        self.log("  ✓ App files restored from archive")
-        ok = True
+            self.log("  \u2713 HF cache merged")
+        else:
+            self.log("  ~ No HF cache in archive; models will be downloaded.")
+
+        if staged_site.is_dir():
+            if self._site_pkg_compatible:
+                self._staged_site_packages = staged_site
+                self.log("  \u2713 Transferred venv packages staged (merged after venv creation).")
+            else:
+                self.log("  ~ Transferred venv packages are from a different Python/platform; ignoring.")
+        else:
+            self.log("  ~ No venv packages in archive (legacy archive); packages will install fresh.")
+
+        models_ok = True
         for mn, mi in MANIFEST["hf_models"].items():
             c = self._cached(mi["model_id"], mi["files"])
             m = [f for f in mi["files"] if f not in c]
             if m:
-                ok = False
-                self.log(f"  ✗ {mn}: {len(m)} missing")
-        if ok:
+                models_ok = False
+                self.log(f"  \u2717 {mn}: {len(m)} missing")
+
+        # Keep _transfer_unpack only while site-packages are staged (cleaned up
+        # after the merge). Otherwise drop it now.
+        if not self._staged_site_packages:
             _safe_rmtree(tmp)
-            self.log("  ✓ Transfer archive adopted.")
+
+        if models_ok:
+            self.log("  \u2713 Transfer archive adopted.")
             return True
-        self.log("  ~ Incomplete archive; will download missing.")
+        self.log("  ~ Incomplete archive; will download missing models.")
         return False
 
     def _merge_tree(self, src: Path, dst: Path):
@@ -1678,37 +2041,38 @@ class Installer:
             elif e.is_file():
                 if t.exists() and t.stat().st_size == e.stat().st_size:
                     continue
-                try: shutil.copy2(e, t)
-                except Exception: pass
+                try:
+                    shutil.copy2(e, t)
+                except Exception:
+                    pass
 
     # ── 9. Audit ──────────────────────────────────────────────────
 
     def audit(self):
         self.detect_env()
-        print("  ── Packages ───────────────────────────────")
+        print("  \u2500\u2500 Packages \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")
         print()
         for name, info in MANIFEST["python_packages"].items():
             imp = info.get("import", name)
             if not VENV_PY.exists():
-                print(f"  ✗ {name} MISSING (venv not created yet)")
+                print(f"  \u2717 {name} MISSING (venv not created yet)")
                 continue
             r = _run([str(VENV_PY), "-c",
                       f"import {imp}; print(getattr({imp},'__version__','?'))"],
                      capture_output=True, text=True, timeout=30, check=False)
-            tag = "✓" if r.returncode == 0 else "✗"
+            tag = "\u2713" if r.returncode == 0 else "\u2717"
             ver = r.stdout.strip() if r.returncode == 0 else "MISSING"
             print(f"  {tag} {name} {ver}")
         print()
-        print("  ── Models ─────────────────────────────────")
+        print("  \u2500\u2500 Models \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")
         print()
         for name, info in MANIFEST["hf_models"].items():
             c = self._cached(info["model_id"], info["files"])
             m = [f for f in info["files"] if f not in c]
-            tag = "✓" if not m else f"✗ {len(m)} missing"
+            tag = "\u2713" if not m else f"\u2717 {len(m)} missing"
             print(f"  {tag} {name}: {info['desc']}")
             for f in m:
                 print(f"        missing: {f}")
-        # torch CUDA check
         print()
         if VENV_PY.exists():
             r = _run([str(VENV_PY), "-c",
@@ -1725,19 +2089,21 @@ class Installer:
     def run_full(self):
         self.detect_env()
 
-        self.log("  ── Transfer archive ───────────────────────")
+        self.log("  \u2500\u2500 Transfer archive \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")
         self.log("")
+        self._staged_site_packages = None
         self.from_archive = self._adopt_transfer()
         self.log("")
 
         self.install_sys_deps()
         self.make_venv()
+        self.install_transferred_site_packages()
         self.install_packages()
         self.fix_torch_cuda()
 
         if self.from_archive:
-            self.log("  ── AI models ──────────────────────────────")
-            self.log("  ✓ Already present from transfer archive.")
+            self.log("  \u2500\u2500 AI models \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500")
+            self.log("  \u2713 Already present from transfer archive.")
             self.log("")
         else:
             self.download_models()
@@ -1746,18 +2112,18 @@ class Installer:
         self._write_receipt()
 
         self.log("")
-        self.log("  ══════════════════════════════════════════")
+        self.log("  \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550")
         if self.errors:
             self.log(f"  Finished with {len(self.errors)} error(s):")
             for e in self.errors:
                 self.log(f"    - {e}")
             self.log("")
-            self.log("  Re-run Cressida-Install.bat to retry.")
+            self.log("  Re-run LVS_viewer_install.bat to retry.")
         else:
-            self.log("  Cressida Viewer setup complete. ⚡")
-            self.log("  Double-click Cressida.bat to start.")
+            self.log("  LVS Viewer setup complete. \u26a1")
+            self.log("  Double-click LVS_Viewer.bat to start.")
         self.log(f"  Folder: {SCRIPT_DIR}")
-        self.log("  ══════════════════════════════════════════")
+        self.log("  \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550")
         self.log("")
 
         if not self.errors:
@@ -1767,7 +2133,7 @@ class Installer:
 # ── CLI ─────────────────────────────────────────────────────────────
 
 def main():
-    p = argparse.ArgumentParser(description=f"Cressida Viewer Installer v{VERSION}")
+    p = argparse.ArgumentParser(description=f"LVS Viewer Installer v{VERSION}")
     p.add_argument("--audit", action="store_true")
     p.add_argument("--packages", action="store_true")
     p.add_argument("--models", action="store_true")
@@ -1782,7 +2148,7 @@ def main():
         for name, info in MANIFEST["hf_models"].items():
             c = inst._cached(info["model_id"], info["files"])
             if any(f not in c for f in info["files"]):
-                print(f"  ✗ {name} incomplete. Run full install first.")
+                print(f"  \u2717 {name} incomplete. Run full install first.")
                 sys.exit(1)
         inst.offer_package()
     elif args.packages:
@@ -1793,6 +2159,7 @@ def main():
     elif args.models:
         inst.detect_env()
         inst.make_venv()
+        inst._staged_site_packages = None
         inst.from_archive = inst._adopt_transfer()
         if not inst.from_archive:
             inst.download_models()

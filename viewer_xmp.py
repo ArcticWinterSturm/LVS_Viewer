@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-cressida_xmp.py — XMP and BAK Sidecar Parser for Cressida
+viewer_xmp.py — XMP and BAK Sidecar Parser for LVS Viewer  (Locusta 2.0.0)
 AGPL v3 · ArcticWinter
 
 Parses Adobe XMP sidecars (.xmp) and RawTherapee backup files (.bak/.pp3).

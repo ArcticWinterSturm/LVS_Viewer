@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -----------------------------------------------------------------------------
-#  Cressida — Hesitancy Parser  (caption clean + score nudges)
+#  LVS Viewer (Locusta 2.0.0) — Hesitancy Parser  (caption clean + score nudges)
 #  Embedded from LVS Selection Assist v1.0.6
 #  License:    AGPL-3.0-or-later
 #  Developer:  ArcticWinter

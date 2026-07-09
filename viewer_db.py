@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-cressida_db.py — Dual-Database Reader for Cressida
+viewer_db.py — Dual-Database Reader for LVS Viewer  (Locusta 2.0.0)
 AGPL v3 · ArcticWinter
 
 Reads both ingest.db and edit.db from the working directory.
@@ -221,7 +221,7 @@ class _DB:
             return self.conn.execute(sql, params).fetchall()
 
 
-class CressidaDB:
+class ViewerDB:
     """Unified reader for ingest.db + edit.db."""
 
     def __init__(self, working_dir: str):

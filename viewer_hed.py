@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-cressida_hed.py — HED Edge Map Decode + Save to /hed
+viewer_hed.py — HED Edge Map Decode + Save to /hed  (Locusta 2.0.0)
 AGPL v3 · ArcticWinter
 """
 
